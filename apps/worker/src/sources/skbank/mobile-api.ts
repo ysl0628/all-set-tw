@@ -30,7 +30,7 @@ const TRANSACTION_DETAILS_PATH = "/api/v1/Account/FetchTransactionDetails";
 const FOREIGN_TRANSACTION_DETAILS_PATH =
   "/api/v1/Account/FetchForeignCurrencyTransactionDetails";
 const LOGOUT_PATH = "/api/v1/Authentication/Logout";
-const SKBANK_APP_VERSION = "5.8.5";
+const SKBANK_APP_VERSION = "5.9.0";
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const TRANSACTION_PAGE_SIZE = 100;
