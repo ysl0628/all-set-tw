@@ -467,30 +467,64 @@ async function openIescCardPage(browser: Browser, portalPage: Page) {
 }
 
 async function clickVisibleControl(page: Page, label: string) {
-  await page.waitForFunction(
-    (expected) =>
-      Array.from(document.querySelectorAll("button, a")).some((element) => {
-        const box = element.getBoundingClientRect();
-        return (
-          element.textContent?.trim() === expected &&
-          box.width > 0 &&
-          box.height > 0
-        );
-      }),
-    { timeout: 15000 },
-    label,
-  );
-  await page.evaluate((expected) => {
-    const item = Array.from(document.querySelectorAll("button, a")).find(
-      (element) => {
-        const box = element.getBoundingClientRect();
-        return (
-          element.textContent?.trim() === expected &&
-          box.width > 0 &&
-          box.height > 0
-        );
-      },
+  try {
+    await page.waitForFunction(
+      (expected) =>
+        Array.from(
+          document.querySelectorAll(
+            'button, a, [role="link"], [role="button"]',
+          ),
+        ).some((element) => {
+          const box = element.getBoundingClientRect();
+          return (
+            element.textContent?.trim() === expected &&
+            box.width > 0 &&
+            box.height > 0
+          );
+        }),
+      { timeout: 15000 },
+      label,
     );
+  } catch (error) {
+    // Short visible labels only: enough to spot a renamed menu item without
+    // logging balances or account numbers.
+    const diagnostic = await page
+      .evaluate(() => ({
+        path: location.pathname + location.hash,
+        controls: Array.from(
+          document.querySelectorAll(
+            'button, a, [role="link"], [role="button"]',
+          ),
+        )
+          .filter((element) => {
+            const box = element.getBoundingClientRect();
+            return box.width > 0 && box.height > 0;
+          })
+          .map((element) => element.textContent?.trim() ?? "")
+          .filter((text) => text && text.length <= 12 && !/\d{4,}/.test(text))
+          .slice(0, 60),
+      }))
+      .catch(() => null);
+    console.warn(
+      JSON.stringify({
+        event: "esun_control_not_found",
+        label,
+        ...diagnostic,
+      }),
+    );
+    throw error;
+  }
+  await page.evaluate((expected) => {
+    const item = Array.from(
+      document.querySelectorAll('button, a, [role="link"], [role="button"]'),
+    ).find((element) => {
+      const box = element.getBoundingClientRect();
+      return (
+        element.textContent?.trim() === expected &&
+        box.width > 0 &&
+        box.height > 0
+      );
+    });
     (item as HTMLElement | undefined)?.click();
   }, label);
 }
