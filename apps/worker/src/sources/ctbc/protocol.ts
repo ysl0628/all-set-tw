@@ -1,3 +1,5 @@
+import { depositAccountName } from "../deposit-account-name";
+import type { ConnectorSessionState } from "@taiwan-fin-hub/shared";
 import type {
   BankAccount,
   BankBalanceSnapshot,
@@ -7,6 +9,7 @@ import type {
 import forge from "node-forge";
 import { z } from "zod";
 import { BANK_SYNC_MONTHS } from "../sync-window";
+import { creditCardLiabilityBalance } from "../credit-card-liability";
 
 // Only the state needed to resume this login is retained, encrypted. A snapshot
 // expires within five minutes; bank response payloads and OTP are not retained.
@@ -31,6 +34,8 @@ export const ctbcConfigSchema = z.object({
   deviceCode: z.guid().optional(),
   deviceSeed: z.string().min(1).optional(),
   pendingSession: ctbcPendingSessionSchema.optional(),
+  /** 最近一次成功登入時銀行提醒定期換密碼（remindPwdChange = "Y"）。 */
+  passwordChangeRecommended: z.boolean().optional(),
 });
 
 export type CtbcConfig = z.infer<typeof ctbcConfigSchema>;
@@ -38,6 +43,33 @@ export type CtbcConfig = z.infer<typeof ctbcConfigSchema>;
 export function parseCtbcConfig(config: unknown): CtbcConfig {
   return ctbcConfigSchema.parse(config);
 }
+
+/** 設定頁只回報換密碼提醒與待驗證的方式、期限，不揭露待驗證登入的內容。 */
+export function describeCtbcSession(
+  stored: Record<string, unknown>,
+  credentialsComplete: boolean,
+): Partial<ConnectorSessionState> {
+  const passwordChangeRecommended = stored.passwordChangeRecommended === true;
+  const pending = ctbcPendingSessionSchema.safeParse(stored.pendingSession);
+  if (!pending.success) return { passwordChangeRecommended };
+  const verificationPending =
+    credentialsComplete && Date.parse(pending.data.expiresAt) > Date.now();
+  return {
+    passwordChangeRecommended,
+    verificationExpiresAt: pending.data.expiresAt,
+    verificationPending,
+    verificationChannel: verificationPending ? pending.data.method : null,
+  };
+}
+
+/**
+ * 換密碼只結束待驗證登入並清除換密碼提醒（catalog 的 resetOnCredentialChangeFields）；
+ * 切換身分證字號或使用者代號時，另外更換虛擬裝置。
+ */
+export const ctbcIdentityReset = {
+  fields: ["userId", "account"],
+  reset: ["deviceCode", "deviceSeed"],
+} as const;
 
 export type CtbcPayloads = {
   depositOverview: unknown;
@@ -72,7 +104,10 @@ type CreditCardGroup = {
   paymentDueDate?: string;
   statementClosingDate?: string;
   statementAmount?: number;
-  paidAmount?: number;
+  /** 前期應繳（prevBal）。 */
+  previousBalance?: number;
+  /** 本期結帳區間入帳的繳款（pmtAmt）；繳的是前一期帳單，不是本期的已繳金額。 */
+  cyclePayment?: number;
   adjustment?: number;
   raw: JsonRecord;
   bills: JsonRecord[];
@@ -108,7 +143,11 @@ export function parseCtbcData(
   const bankAccounts: CtbcData["bankAccounts"] = deposits.map((account) => ({
     sourceId: accountSourceIds.get(account.accountId)!,
     institutionName: "中國信託商業銀行",
-    accountName: account.accountNickName || "中國信託存款帳戶",
+    accountName: depositAccountName(
+      account.accountNickName,
+      last4(account.accountId),
+      account.accountNickName || "中國信託存款帳戶",
+    ),
     accountType: depositAccountType(account),
     currency: TWD,
     raw: sanitizeDepositAccount(account),
@@ -148,29 +187,51 @@ export function parseCtbcData(
   );
   const cardAccounts = buildCreditCardAccounts(cardCurrencies, cardMetadata);
   bankAccounts.push(...cardAccounts);
-  bankBalanceSnapshots.push(...buildCreditCardSnapshots(selectedGroups, now));
+  const unbilledPayments =
+    payloads.unbilled === undefined
+      ? undefined
+      : unbilledPaymentTotals(unbilledTransactions);
+  bankBalanceSnapshots.push(
+    ...buildCreditCardSnapshots(
+      selectedGroups,
+      payloads.unbilled === undefined
+        ? undefined
+        : unbilledTotals(unbilledTransactions),
+      unbilledPayments,
+      now,
+    ),
+  );
 
-  const creditCardBills = selectedGroups.map((group) => ({
-    accountId: creditCardSourceId(group.currency),
-    sourceId: `${creditCardSourceId(group.currency)}:bill:${group.billingPeriod}`,
-    billingPeriod: group.billingPeriod,
-    statementAmount: group.statementAmount,
-    minimumPayment: group.minimumPayment,
-    paidAmount: group.paidAmount,
-    isPaid:
-      group.statementAmount != null && group.paidAmount != null
-        ? group.paidAmount >= group.statementAmount
-        : undefined,
-    paymentDueDate: group.paymentDueDate,
-    statementClosingDate: group.statementClosingDate,
-    currency: group.currency,
-    raw: sanitizeCreditCardGroup(group),
-  }));
+  const creditCardBills = selectedGroups.map((group) => {
+    const paidAmount = billPaidAmount(group, selectedGroups, unbilledPayments);
+    return {
+      accountId: creditCardSourceId(group.currency),
+      sourceId: `${creditCardSourceId(group.currency)}:bill:${group.billingPeriod}`,
+      billingPeriod: group.billingPeriod,
+      statementAmount: group.statementAmount,
+      minimumPayment: group.minimumPayment,
+      paidAmount,
+      isPaid:
+        group.statementAmount != null && paidAmount != null
+          ? paidAmount >= group.statementAmount
+          : undefined,
+      paymentDueDate: group.paymentDueDate,
+      statementClosingDate: group.statementClosingDate,
+      currency: group.currency,
+      raw: sanitizeCreditCardGroup(group),
+    };
+  });
+  const cardNames = uniqueCardNames(cardMetadata);
   bankTransactions.push(
     ...reconcileCreditCardLifecycle(
       [...parseCreditCardTransactions(selectedGroups), ...unbilledTransactions],
       realtimeTransactions,
-    ),
+    ).map((transaction) => ({
+      ...transaction,
+      cardName: transaction.cardLast4
+        ? cardNames.get(transaction.cardLast4)
+        : undefined,
+    })),
   );
 
   return {
@@ -297,7 +358,8 @@ function parseCreditCardGroups(payload: unknown): CreditCardGroup[] {
         paymentDueDate: normalizeCardDate(summary.pmtExpDt) ?? undefined,
         statementClosingDate: normalizeCardDate(summary.billDt) ?? undefined,
         statementAmount: numberValue(summary.billAmt),
-        paidAmount: numberValue(summary.pmtAmt),
+        previousBalance: numberValue(summary.prevBal),
+        cyclePayment: numberValue(summary.pmtAmt),
         adjustment: numberValue(summary.adjust),
         raw: summary,
         bills: arrayAt(groupValue, "bills").filter(isRecord),
@@ -336,9 +398,9 @@ function buildCreditCardAccounts(
   return currencies.map((currency) => ({
     sourceId: creditCardSourceId(currency),
     institutionName: "中國信託商業銀行",
-    accountName:
-      metadata[0]?.cardName ||
-      `${metadata[0]?.positiveOrAttached || ""}中國信託信用卡`.trim(),
+    // One account per currency holds every card's shared bill; individual
+    // cards are identified on transactions, not by the first card's name.
+    accountName: "中國信託信用卡",
     accountType: "credit" as const,
     currency,
     raw: {
@@ -351,29 +413,121 @@ function buildCreditCardAccounts(
   }));
 }
 
-function buildCreditCardSnapshots(groups: CreditCardGroup[], now: Date) {
+/** 各幣別已入帳未結帳的消費淨額（正數為欠款），不含繳款；授權另計不納入。 */
+function unbilledTotals(transactions: CtbcCardTransactionCandidate[]) {
+  const totals = new Map<string, number>();
+  for (const transaction of transactions) {
+    if (isCardPayment(transaction)) continue;
+    totals.set(
+      transaction.currency,
+      (totals.get(transaction.currency) ?? 0) - transaction.amount,
+    );
+  }
+  return totals;
+}
+
+/** 各幣別結帳後已入帳的繳款合計，用於判斷最新一期帳單是否已繳。 */
+function unbilledPaymentTotals(transactions: CtbcCardTransactionCandidate[]) {
+  const totals = new Map<string, number>();
+  for (const transaction of transactions) {
+    if (!isCardPayment(transaction)) continue;
+    totals.set(
+      transaction.currency,
+      (totals.get(transaction.currency) ?? 0) + transaction.amount,
+    );
+  }
+  return totals;
+}
+
+function isCardPayment(transaction: CtbcCardTransactionCandidate) {
+  return (
+    transaction.amount > 0 &&
+    /繳款|扣繳|自扣|payment/i.test(transaction.description ?? "")
+  );
+}
+
+/**
+ * 中信帳單的 pmtAmt 是該結帳區間入帳的繳款，用來繳前一期（prevBal）。
+ * 因此較早期別的已繳金額取下一期的 pmtAmt，且下一期 prevBal 須等於本期應繳，
+ * 對不上時為未知；最新一期尚無下一期帳單，改用本次未出帳明細中的繳款。
+ */
+function billPaidAmount(
+  group: CreditCardGroup,
+  groups: CreditCardGroup[],
+  unbilledPayments: Map<string, number> | undefined,
+) {
+  const next = groups
+    .filter(
+      (candidate) =>
+        candidate.currency === group.currency &&
+        candidate.billingPeriod > group.billingPeriod,
+    )
+    .sort(compareCreditCardGroups)
+    .at(-1);
+  if (!next)
+    return unbilledPayments === undefined
+      ? undefined
+      : (unbilledPayments.get(group.currency) ?? 0);
+  return next.previousBalance != null &&
+    next.previousBalance === group.statementAmount
+    ? next.cyclePayment
+    : undefined;
+}
+
+function buildCreditCardSnapshots(
+  groups: CreditCardGroup[],
+  unbilled: Map<string, number> | undefined,
+  unbilledPayments: Map<string, number> | undefined,
+  now: Date,
+) {
   const newestByCurrency = new Map<string, CreditCardGroup>();
   for (const group of groups.sort(compareCreditCardGroups)) {
     if (!newestByCurrency.has(group.currency))
       newestByCurrency.set(group.currency, group);
   }
-  return Array.from(newestByCurrency.values()).map((group) => {
-    const remainingDue = remainingDueForGroup(group);
-    const sourceId = creditCardSourceId(group.currency);
-    return {
+  const snapshots: Array<Omit<BankBalanceSnapshot, "id" | "connectorId">> =
+    Array.from(newestByCurrency.values()).map((group) => {
+      const remainingDue = remainingDueForGroup(
+        group,
+        unbilledPayments?.get(group.currency) ?? 0,
+      );
+      const sourceId = creditCardSourceId(group.currency);
+      return {
+        accountId: sourceId,
+        sourceId: `${sourceId}:${now.toISOString()}`,
+        balance: creditCardLiabilityBalance(
+          remainingDue ?? 0,
+          unbilled?.get(group.currency) ?? 0,
+        ),
+        statementBalance: group.statementAmount,
+        availableBalance: undefined,
+        paymentDueDate: group.paymentDueDate,
+        statementClosingDate: group.statementClosingDate,
+        noPaymentNeeded: remainingDue == null ? undefined : remainingDue <= 0,
+        currency: group.currency,
+        asOfAt: now.toISOString(),
+        raw: sanitizeCreditCardGroup(group),
+      };
+    });
+  // 尚無帳單的幣別只有未出帳消費，負債即未出帳總額。
+  for (const [currency, amount] of unbilled ?? []) {
+    if (newestByCurrency.has(currency)) continue;
+    const sourceId = creditCardSourceId(currency);
+    snapshots.push({
       accountId: sourceId,
       sourceId: `${sourceId}:${now.toISOString()}`,
-      balance: remainingDue == null ? 0 : -Math.abs(remainingDue),
-      statementBalance: group.statementAmount,
+      balance: creditCardLiabilityBalance(0, amount),
+      statementBalance: undefined,
       availableBalance: undefined,
-      paymentDueDate: group.paymentDueDate,
-      statementClosingDate: group.statementClosingDate,
-      noPaymentNeeded: remainingDue == null ? undefined : remainingDue === 0,
-      currency: group.currency,
+      paymentDueDate: undefined,
+      statementClosingDate: undefined,
+      noPaymentNeeded: undefined,
+      currency,
       asOfAt: now.toISOString(),
-      raw: sanitizeCreditCardGroup(group),
-    };
-  });
+      raw: { currency, unbilledAmount: amount },
+    });
+  }
+  return snapshots;
 }
 
 function parseCreditCardTransactions(groups: CreditCardGroup[]) {
@@ -426,6 +580,7 @@ function parseCreditCardTransactions(groups: CreditCardGroup[]) {
         description,
         counterparty: description,
         status: "posted",
+        cardLast4: transactionCardLast4(bill),
         raw: sanitizeCreditCardTransaction(bill),
         matchKey,
         identityKey,
@@ -454,7 +609,9 @@ function parseRealtimeTransactions(payload: unknown) {
     const authorizedAt =
       normalizeTaipeiDateTime(value.txnDateTime) ?? transactionDate;
     const rawAmount = numberValue(value.txnAmt);
-    if (!transactionDate || rawAmount == null || rawAmount === 0) return [];
+    if (rawAmount === 0) return [];
+    if (!transactionDate || rawAmount == null)
+      throw new Error("中信即時授權日期或金額格式無法辨識。");
     const description = optionalString(value.merchName) || "中國信託信用卡消費";
     const transactionType = optionalString(value.txnType) ?? "";
     const refund =
@@ -479,6 +636,7 @@ function parseRealtimeTransactions(payload: unknown) {
         description,
         counterparty: description,
         status: "pending",
+        cardLast4: transactionCardLast4(value),
         raw: sanitizeRealtimeTransaction(value),
         matchKey,
         identityKey: [
@@ -537,6 +695,7 @@ function parseUnbilledTransactions(payload: unknown) {
         description,
         counterparty: description,
         status: "posted",
+        cardLast4: transactionCardLast4(value),
         raw: sanitizeCreditCardTransaction(value),
         matchKey,
         identityKey: [
@@ -659,7 +818,7 @@ export function ctbcTransactionsMatch(
   );
 }
 
-function purchaseDay(value: string) {
+export function purchaseDay(value: string) {
   const timestamp = value.includes("T") ? Date.parse(value) : NaN;
   return Number.isFinite(timestamp)
     ? new Date(timestamp + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
@@ -685,12 +844,51 @@ function normalizeCardDate(value: unknown) {
   return normalizeDate(value);
 }
 
+// qu002/qu041 removeTrailingUnderscore: suffix markers are not display digits.
+function displayCardLast4(value: unknown) {
+  const text = stringValue(value).trim();
+  const marker = text.lastIndexOf("_");
+  return last4(marker < 0 ? text : text.slice(0, marker));
+}
+
+function cardMetadataSuffix(value: JsonRecord) {
+  const suffix = displayCardLast4(value.cardNoSuffixFour);
+  const masked = displayCardLast4(value.cardNo);
+  if (suffix && masked && suffix !== masked) return undefined;
+  return suffix ?? masked;
+}
+
+// Conflicting card number fields leave the card unknown rather than guessed.
+function transactionCardLast4(value: JsonRecord) {
+  const candidates = [value.cardNoSuffixFour, value.cardNo, value.fullCardNo]
+    .map(displayCardLast4)
+    .filter((suffix): suffix is string => !!suffix);
+  return new Set(candidates).size === 1 ? candidates[0] : undefined;
+}
+
+// Even identical duplicate suffixes cannot prove a unique physical card.
+function uniqueCardNames(
+  metadata: Array<{ cardLast4?: string; cardName?: string }>,
+) {
+  const counts = new Map<string, number>();
+  for (const card of metadata)
+    if (card.cardLast4)
+      counts.set(card.cardLast4, (counts.get(card.cardLast4) ?? 0) + 1);
+  return new Map(
+    metadata.flatMap((card) =>
+      card.cardLast4 && card.cardName && counts.get(card.cardLast4) === 1
+        ? [[card.cardLast4, card.cardName] as const]
+        : [],
+    ),
+  );
+}
+
 function parseCardMetadata(payload: unknown) {
   return arrayAt(responseData(payload), "cardDataList").flatMap((value) => {
     if (!isRecord(value)) return [];
     return [
       {
-        cardLast4: last4(stringValue(value.cardNoSuffixFour || value.cardNo)),
+        cardLast4: cardMetadataSuffix(value),
         cardName: optionalString(value.cardName),
         positiveOrAttached: optionalString(value.positiveOrAttached),
       },
@@ -698,13 +896,11 @@ function parseCardMetadata(payload: unknown) {
   });
 }
 
-function remainingDueForGroup(group: CreditCardGroup) {
-  if (group.currentPayment != null) return Math.max(0, group.currentPayment);
-  if (group.statementAmount == null) return undefined;
-  return Math.max(
-    0,
-    group.statementAmount - (group.paidAmount ?? 0) + (group.adjustment ?? 0),
-  );
+/** 最新一期帳單應繳扣除結帳後已入帳的繳款；溢繳為負數。 */
+function remainingDueForGroup(group: CreditCardGroup, payments: number) {
+  const due = group.currentPayment ?? group.statementAmount;
+  if (due == null) return undefined;
+  return Math.max(0, due) - payments;
 }
 
 function sanitizeDepositAccount(account: CtbcDepositAccount) {
@@ -740,9 +936,9 @@ function sanitizeCreditCardGroup(group: CreditCardGroup) {
     minPmtAmt: group.minimumPayment,
     pmtExpDt: group.paymentDueDate,
     billDt: group.statementClosingDate,
-    prevBal: numberValue(group.raw.prevBal),
+    prevBal: group.previousBalance,
     billAmt: group.statementAmount,
-    pmtAmt: group.paidAmount,
+    pmtAmt: group.cyclePayment,
     adjust: group.adjustment,
   };
 }
@@ -958,7 +1154,7 @@ function stableHash(value: string) {
   return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
-function normalizeMerchantName(value: string) {
+export function normalizeMerchantName(value: string) {
   return value.replace(/[\s\-_－—*＊()（）,.，。]/g, "").toLowerCase();
 }
 
@@ -971,3 +1167,5 @@ function dedupeBySourceId<T extends { sourceId: string }>(records: T[]) {
 function isRecord(value: unknown): value is JsonRecord {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
+
+export { numberValue as parseCtbcAmount, normalizeDate as normalizeCtbcDate };

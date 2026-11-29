@@ -305,6 +305,55 @@ describe("台新驗證碼換圖與登入保護", () => {
       }
     },
   );
+
+  it("登入 frame 在送出前被銀行替換時重開登入頁，不在舊 frame 送出登入", async () => {
+    const { page, browser } = captchaSession([1, 2], {
+      loginDetail: "使用者密碼錯誤",
+    });
+    const frame = Object.assign(page, { detached: false });
+    frame.goto.mockImplementation(async () => {
+      frame.detached = false;
+    });
+    frame.type.mockImplementationOnce(async () => {
+      frame.detached = true;
+      throw new Error("Attempted to use detached Frame 'synthetic-frame'.");
+    });
+    const recognizeCaptcha = vi.fn().mockResolvedValue("123456");
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    try {
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      mockCaptchaBrowser(browser);
+      await expect(
+        createTaishinConnector(
+          { fetch } as unknown as Fetcher,
+          recognizeCaptcha,
+        ).sync({
+          userId: "synthetic-id",
+          account: "synthetic-user",
+          password: "synthetic-password",
+        }),
+      ).rejects.toMatchObject({ name: "TaishinCredentialRejectedError" });
+      expect(page.goto).toHaveBeenCalledTimes(2);
+      expect(page.type).toHaveBeenCalledTimes(2);
+      const attempts = log.mock.calls
+        .map(([value]) => JSON.parse(String(value)))
+        .filter((value) => value.event === "taishin_auto_login_attempt");
+      expect(
+        attempts.map(({ outcome, totalLoginRequests }) => ({
+          outcome,
+          totalLoginRequests,
+        })),
+      ).toEqual([
+        { outcome: "frame_detached", totalLoginRequests: 0 },
+        { outcome: "credential_rejected", totalLoginRequests: 1 },
+      ]);
+      expect(browser.close).toHaveBeenCalledOnce();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });
 
 function mockCaptchaBrowser(
@@ -643,6 +692,85 @@ describe("台新必要金融查詢", () => {
         input.path.endsWith("/web1/rb0102/query"),
       ),
     ).toBe(false);
+
+    // 外幣端點回 EBF0015 的實際外層格式未確認（#376 只有錯誤文字），
+    // 餘額與明細各用一種外層，兩種都要視為無查詢權限。
+    const fxNoPermission = responsePage((input) =>
+      input.path.endsWith("/getRB08000100QueryRealtimeBalance")
+        ? { error: { message: "(EBF0015)客戶無此交易權限" }, data: null }
+        : undefined,
+    );
+    const fxOverviewOnly = await fetchTaishinBankData(
+      fxNoPermission.page,
+      () => {},
+      bankNow,
+    );
+    const fxAccounts = fxOverviewOnly.bankAccounts.filter(
+      (row) => row.accountType === "savings" && row.currency !== "TWD",
+    );
+    expect(fxAccounts.map((row) => row.currency)).toEqual(["USD", "JPY"]);
+    // 總覽 BALANCE 是活存餘額（不含定存的 ALL_BALANCE）。
+    expect(
+      fxOverviewOnly.bankBalanceSnapshots
+        .filter((row) =>
+          fxAccounts.some((acc) => acc.sourceId === row.accountId),
+        )
+        .map((row) => [row.currency, row.balance, row.availableBalance]),
+    ).toEqual([
+      ["USD", 125.25, undefined],
+      ["JPY", 0, undefined],
+    ]);
+    expect(
+      fxOverviewOnly.bankTransactions.some((row) => row.currency !== "TWD"),
+    ).toBe(false);
+    expect(
+      fxNoPermission.evaluate.mock.calls.some(([, input]) =>
+        input.path.endsWith("/getRB08020100ForeignTranDetail"),
+      ),
+    ).toBe(false);
+    expect(fxOverviewOnly.bankAccounts.at(-1)?.accountType).toBe("credit");
+
+    const fxDetailNoPermission = responsePage((input) =>
+      input.path.endsWith("/getRB08020100ForeignTranDetail")
+        ? { RESULT: "ERROR", ERRORMSG: "(EBF0015)客戶無此交易權限" }
+        : undefined,
+    );
+    const fxBalanceOnly = await fetchTaishinBankData(
+      fxDetailNoPermission.page,
+      () => {},
+      bankNow,
+    );
+    expect(
+      fxBalanceOnly.bankAccounts.map((row) => [row.accountType, row.currency]),
+    ).toEqual([
+      ["savings", "TWD"],
+      ["savings", "USD"],
+      ["savings", "JPY"],
+      ["credit", "TWD"],
+    ]);
+    expect(
+      fxBalanceOnly.bankTransactions.some((row) => row.currency !== "TWD"),
+    ).toBe(false);
+    expect(
+      fxBalanceOnly.bankTransactions.filter(
+        (row) => row.accountId === fxBalanceOnly.bankAccounts[0]!.sourceId,
+      ),
+    ).toHaveLength(3);
+
+    // 其他錯誤仍使整次同步失敗，訊息保留可辨識的端點（不被長 token 遮罩吃掉）。
+    const fxOtherError = responsePage((input) =>
+      input.path.endsWith("/getRB08000100QueryRealtimeBalance")
+        ? { error: { message: "(EBF9999)系統異常" }, data: null }
+        : undefined,
+    );
+    const otherError = await fetchTaishinBankData(
+      fxOtherError.page,
+      () => {},
+      bankNow,
+    ).catch((error: unknown) => error);
+    expect(safeErrorMessage(otherError)).toContain(
+      "rb0800 QueryRealtimeBalance 回傳錯誤：(EBF9999)系統異常",
+    );
   });
 
   it("即時消費忙碌重試耗盡時整次失敗，不能以空清單成功", async () => {

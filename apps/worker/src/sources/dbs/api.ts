@@ -4,6 +4,7 @@ import {
   dbsTransactionTargets,
   type DbsPayloads,
 } from "./protocol";
+import type { SourceSyncError, SourceSyncErrorSource } from "../sync-error";
 
 const API_BASE = "/prd/api/tw/v1";
 /** 每個月份最多讀取的分頁數；超過時視為回應異常，不寫入部分資料。 */
@@ -13,7 +14,7 @@ const COUNT_PER_PAGE = 20;
 export type DbsErrorKind =
   "credentials" | "locked" | "duplicate_session" | "connection" | "protocol";
 
-export class DbsApiError extends Error {
+export class DbsApiError extends Error implements SourceSyncErrorSource {
   constructor(
     readonly kind: DbsErrorKind,
     readonly operation?: string,
@@ -24,6 +25,10 @@ export class DbsApiError extends Error {
   ) {
     super(`星展 API：${kind}`);
     this.name = "DbsApiError";
+  }
+
+  toSyncError(): SourceSyncError {
+    return { status: 502, code: "DBS_CONNECTION_FAILED" };
   }
 }
 

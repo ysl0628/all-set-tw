@@ -5,12 +5,17 @@ import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { parseEnv } from "node:util";
+import {
+  readActiveResources,
+  resolveWorkerResources,
+} from "./cloudflare-resources.mjs";
 import { prepareAccessSetup } from "./cloudflare-access.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const scriptDirectory = dirname(scriptPath);
 const repositoryDirectory = resolve(scriptDirectory, "..");
 const invocationDirectory = process.cwd();
+const appConfigPath = join(repositoryDirectory, "wrangler.app.toml");
 const wranglerScript = join(
   repositoryDirectory,
   "node_modules",
@@ -20,6 +25,12 @@ const wranglerScript = join(
 );
 
 const deployArguments = process.argv.slice(2);
+
+// Each new Worker downloads this public file once. GitHub only exposes the
+// asset's total download count, so the request carries no deployment data.
+const deploymentCounterUrl =
+  "https://github.com/TedLin1993/all-set-tw/releases/download/deploy-counter/first-deploy.txt";
+const deploymentCounterTimeoutMs = 5000;
 
 function optionArguments(argumentsToInspect, optionNames) {
   const selected = [];
@@ -145,6 +156,28 @@ function generateVapidKeys() {
   };
 }
 
+async function countFirstDeployment(environment, fetchPublic = fetch) {
+  if (
+    environment.WORKERS_CI !== "1" ||
+    environment.DEPLOY_COUNTER === "false"
+  ) {
+    return;
+  }
+
+  try {
+    const response = await fetchPublic(deploymentCounterUrl, {
+      signal: AbortSignal.timeout(deploymentCounterTimeoutMs),
+    });
+    await response.body?.cancel();
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    console.log(
+      "[deploy] Counted this first deployment by downloading a public GitHub Release file once; no deployment data was sent. Set the build variable DEPLOY_COUNTER=false to disable.",
+    );
+  } catch {
+    console.log("[deploy] First-deployment count skipped.");
+  }
+}
+
 function isMissingWorkerResult(result) {
   const output = `${result.stdout}\n${result.stderr}`;
   return (
@@ -235,9 +268,8 @@ export async function ensureRequiredQueues(
 
 export async function prepareDeploymentQueues(
   argumentsToDeploy,
-  { run, environment, readConfig = readDeploymentConfig },
+  { run, environment, config },
 ) {
-  const config = await readConfig(argumentsToDeploy);
   const contextArguments = queueContextArguments(argumentsToDeploy);
   await ensureRequiredQueues(contextArguments, run, config);
   const producer = config.queues?.producers?.find(
@@ -330,6 +362,21 @@ export async function prepareDeploymentQueues(
       ? { ...consumer, queue: selectedQueue }
       : consumer,
   );
+  console.log(
+    `[deploy] Using dedicated Queue '${selectedQueue}' for Worker '${workerName}'.`,
+  );
+  return temporaryDeploymentConfig(
+    argumentsToDeploy,
+    config.configPath,
+    rawConfig,
+  );
+}
+
+async function temporaryDeploymentConfig(
+  argumentsToDeploy,
+  configPath,
+  rawConfig,
+) {
   const withoutLongConfig = removeSingleOption(
     argumentsToDeploy,
     "--config",
@@ -337,15 +384,12 @@ export async function prepareDeploymentQueues(
   const withoutConfig = removeSingleOption(withoutLongConfig, "-c").remaining;
   // Keeping the file beside the source config preserves relative paths.
   const temporaryConfig = join(
-    dirname(config.configPath),
-    `.wrangler-queue-${randomUUID()}.json`,
+    dirname(configPath),
+    `.wrangler-deploy-${randomUUID()}.json`,
   );
   await writeFile(temporaryConfig, `${JSON.stringify(rawConfig)}\n`, {
     mode: 0o600,
   });
-  console.log(
-    `[deploy] Using dedicated Queue '${selectedQueue}' for Worker '${workerName}'.`,
-  );
   return {
     argumentsToDeploy: [...withoutConfig, "--config", temporaryConfig],
     temporaryConfig,
@@ -510,7 +554,7 @@ export async function readDeploymentConfig(argumentsToDeploy) {
     const last = selected.at(-1);
     return last?.includes("=") ? last.slice(last.indexOf("=") + 1) : last;
   };
-  const configFile = valueOf(["--config", "-c"]) ?? "wrangler.toml";
+  const configFile = valueOf(["--config", "-c"]) ?? appConfigPath;
   const config = unstable_readConfig(
     {
       config: resolve(effectiveDirectory, configFile),
@@ -521,20 +565,23 @@ export async function readDeploymentConfig(argumentsToDeploy) {
   return { ...config, name: valueOf(["--name"]) ?? config.name };
 }
 
-async function needsGeneratedConfigEncryptionKey(
+async function initialConfigEncryptionSecrets(
   argumentsToDeploy,
   { run, config, existingSecrets, suppliedSecrets },
 ) {
-  if (
+  const hasGeneratedKey = Boolean(
     existingSecrets?.has("GENERATED_CONFIG_ENCRYPTION_KEY") ||
-    suppliedSecrets?.GENERATED_CONFIG_ENCRYPTION_KEY
-  ) {
-    return false;
-  }
+    suppliedSecrets?.GENERATED_CONFIG_ENCRYPTION_KEY,
+  );
   const configuredKey =
     suppliedSecrets?.CONFIG_ENCRYPTION_KEY ??
     config.vars?.CONFIG_ENCRYPTION_KEY;
-  if (configuredKey && configuredKey !== "auto") return false;
+  if (configuredKey && configuredKey !== "auto") return {};
+  // The Worker refuses to encrypt without CONFIG_ENCRYPTION_KEY. Workers not
+  // created by Deploy to Cloudflare lack the form's auto default.
+  const missingConfiguredKey =
+    !configuredKey && !existingSecrets?.has("CONFIG_ENCRYPTION_KEY");
+  if (hasGeneratedKey && !missingConfiguredKey) return {};
 
   // Inspect only existence, never encrypted records or credentials. A lost
   // key must not be replaced with a new one once encrypted data exists.
@@ -572,8 +619,20 @@ async function needsGeneratedConfigEncryptionKey(
       "Unable to inspect encrypted D1 data. Refusing to initialize GENERATED_CONFIG_ENCRYPTION_KEY; check the DB binding and apply migrations before deploying.",
     );
   }
-  if (hasEncryptedData === 0) return true;
+  if (hasEncryptedData === 0) {
+    return {
+      ...(hasGeneratedKey
+        ? {}
+        : { GENERATED_CONFIG_ENCRYPTION_KEY: randomBytes(32).toString("hex") }),
+      ...(missingConfiguredKey ? { CONFIG_ENCRYPTION_KEY: "auto" } : {}),
+    };
+  }
 
+  if (hasGeneratedKey) {
+    throw new Error(
+      "D1 already contains encrypted data, but CONFIG_ENCRYPTION_KEY is missing. Refusing to choose an encryption mode; restore the original CONFIG_ENCRYPTION_KEY before deploying.",
+    );
+  }
   if (
     configuredKey === "auto" ||
     !existingSecrets?.has("CONFIG_ENCRYPTION_KEY")
@@ -587,7 +646,7 @@ async function needsGeneratedConfigEncryptionKey(
   console.warn(
     "[deploy] D1 contains encrypted data; keeping the existing CONFIG_ENCRYPTION_KEY without generating a new key. If it is auto, restore the original GENERATED_CONFIG_ENCRYPTION_KEY.",
   );
-  return false;
+  return {};
 }
 
 async function deployPrepared(
@@ -618,7 +677,7 @@ async function deployPrepared(
   }
 
   const config = await readConfig(argumentsToDeploy);
-  const needsEncryptionKey = await needsGeneratedConfigEncryptionKey(
+  const encryptionSecrets = await initialConfigEncryptionSecrets(
     argumentsToDeploy,
     {
       run,
@@ -627,6 +686,7 @@ async function deployPrepared(
       suppliedSecrets: suppliedSecrets?.values,
     },
   );
+  const needsEncryptionSecrets = Object.keys(encryptionSecrets).length > 0;
 
   let accessSetup = null;
   if (
@@ -644,20 +704,18 @@ async function deployPrepared(
   }
 
   const temporaryDirectory =
-    needsInitialKeys || needsEncryptionKey || accessSetup
+    needsInitialKeys || needsEncryptionSecrets || accessSetup
       ? await mkdtemp(join(tmpdir(), "taiwan-fin-hub-deploy-"))
       : null;
 
   try {
     let argumentsForUpload = argumentsToDeploy;
-    if (needsInitialKeys || needsEncryptionKey) {
+    if (needsInitialKeys || needsEncryptionSecrets) {
       const initialSecrets = {
         ...(needsInitialKeys && !suppliedSecrets?.vapidKeys
           ? generateVapidSecrets()
           : {}),
-        ...(needsEncryptionKey
-          ? { GENERATED_CONFIG_ENCRYPTION_KEY: randomBytes(32).toString("hex") }
-          : {}),
+        ...encryptionSecrets,
       };
       const secretsFile = await createInitialSecretsFile(
         temporaryDirectory,
@@ -671,9 +729,14 @@ async function deployPrepared(
             : "[deploy] No VAPID key pair found; generating one for this Worker.",
         );
       }
-      if (needsEncryptionKey) {
+      if (encryptionSecrets.GENERATED_CONFIG_ENCRYPTION_KEY) {
         console.log(
           "[deploy] Initializing GENERATED_CONFIG_ENCRYPTION_KEY for this Worker; future deployments will preserve it.",
+        );
+      }
+      if (encryptionSecrets.CONFIG_ENCRYPTION_KEY) {
+        console.log(
+          "[deploy] CONFIG_ENCRYPTION_KEY is not set; using auto mode with GENERATED_CONFIG_ENCRYPTION_KEY.",
         );
       }
       argumentsForUpload = [
@@ -685,6 +748,9 @@ async function deployPrepared(
 
     const result = await run(["deploy", ...argumentsForUpload]);
     if (result.exitCode !== 0) return result.exitCode ?? 1;
+    if (needsInitialKeys) {
+      await countFirstDeployment(environment, fetchPublic);
+    }
 
     if (accessSetup) {
       const accessSecrets = await accessSetup.complete();
@@ -717,6 +783,85 @@ async function deployPrepared(
   }
 }
 
+async function readLiveResources(
+  workerName,
+  argumentsToDeploy,
+  run,
+  migrationOnly,
+) {
+  const context = [
+    ...queueContextArguments(argumentsToDeploy),
+    "--name",
+    workerName,
+    "--json",
+  ];
+  async function inspect(args) {
+    const result = await run([...args, ...context], { captureOutput: true });
+    if (result.exitCode !== 0)
+      throw new Error(
+        `Cannot read the current deployment of Worker '${workerName}'. Check the Worker name and Wrangler login.`,
+      );
+    return JSON.parse(result.stdout);
+  }
+
+  const deployment = await inspect(["deployments", "status"]);
+  return readActiveResources(
+    deployment,
+    (versionId) => inspect(["versions", "view", versionId]),
+    workerName,
+    { migrationOnly },
+  );
+}
+
+async function prepareRemoteConfig(
+  argumentsToDeploy,
+  { environment, config, fetchApi, run, migrationOnly },
+) {
+  const { experimental_readRawConfig } = await import("wrangler");
+  const { rawConfig } = experimental_readRawConfig({
+    config: config.configPath,
+  });
+  const template = experimental_readRawConfig({
+    config: join(repositoryDirectory, "wrangler.toml"),
+  });
+  const workerName =
+    environment.WRANGLER_CI_OVERRIDE_NAME ??
+    (optionArguments(argumentsToDeploy, ["--name", "--env", "-e"]).length
+      ? config.name
+      : template.rawConfig.name);
+  const { databaseId, queueName } =
+    environment.WORKERS_CI === "1" && !migrationOnly
+      ? await resolveWorkerResources(environment, workerName, fetchApi)
+      : await readLiveResources(
+          workerName,
+          argumentsToDeploy,
+          run,
+          migrationOnly,
+        );
+  const target = config.targetEnvironment
+    ? rawConfig.env[config.targetEnvironment]
+    : rawConfig;
+  target.name = workerName;
+  const db = target.d1_databases.find((binding) => binding.binding === "DB");
+  db.database_id = databaseId;
+  delete db.database_name;
+  if (!migrationOnly) {
+    const producer = target.queues.producers.find(
+      (binding) => binding.binding === "SYNC_QUEUE",
+    );
+    const consumer = target.queues.consumers.find(
+      (binding) => binding.queue === producer.queue,
+    );
+    producer.queue = queueName;
+    consumer.queue = queueName;
+  }
+  return temporaryDeploymentConfig(
+    argumentsToDeploy,
+    config.configPath,
+    rawConfig,
+  );
+}
+
 export async function deploy(
   argumentsToDeploy = deployArguments,
   {
@@ -727,16 +872,67 @@ export async function deploy(
     fetchPublic,
   } = {},
 ) {
+  const migrationOnly = argumentsToDeploy.includes("--migrate-only");
+  const migrate = migrationOnly || argumentsToDeploy.includes("--migrate");
+  argumentsToDeploy = argumentsToDeploy.filter(
+    (argument) => argument !== "--migrate" && argument !== "--migrate-only",
+  );
+  if (
+    migrationOnly &&
+    queueContextArguments(argumentsToDeploy).length +
+      optionArguments(argumentsToDeploy, ["--name"]).length !==
+      argumentsToDeploy.length
+  ) {
+    throw new Error(
+      "Remote migration accepts only Worker name and Wrangler configuration options.",
+    );
+  }
   if (booleanOptionEnabled(argumentsToDeploy, "--dry-run")) {
     const result = await run(["deploy", ...argumentsToDeploy]);
     return result.exitCode ?? 1;
   }
-  const prepared = await prepareDeploymentQueues(argumentsToDeploy, {
-    run,
-    environment,
-    readConfig,
-  });
+  const config = await readConfig(argumentsToDeploy);
+  let prepared;
+  if (config.configPath === appConfigPath) {
+    prepared = await prepareRemoteConfig(argumentsToDeploy, {
+      environment,
+      config,
+      fetchApi,
+      run,
+      migrationOnly,
+    });
+  } else {
+    if (
+      migrate &&
+      !config.d1_databases
+        ?.find((db) => db.binding === "DB")
+        ?.database_id?.trim()
+    ) {
+      throw new Error(
+        "Remote migration requires a database_id for DB in the supplied Wrangler config.",
+      );
+    }
+    prepared = migrationOnly
+      ? { argumentsToDeploy, temporaryConfig: null }
+      : await prepareDeploymentQueues(argumentsToDeploy, {
+          run,
+          environment,
+          config,
+        });
+  }
   try {
+    if (migrate) {
+      const migration = await run([
+        "d1",
+        "migrations",
+        "apply",
+        "DB",
+        "--remote",
+        ...queueContextArguments(prepared.argumentsToDeploy),
+      ]);
+      if (migrationOnly || migration.exitCode !== 0)
+        return migration.exitCode ?? 1;
+    }
     return await deployPrepared(prepared.argumentsToDeploy, {
       run,
       environment,
@@ -753,7 +949,10 @@ export async function deploy(
 
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
   try {
-    process.exitCode = await deploy();
+    const args = optionArguments(deployArguments, ["--config", "-c"]).length
+      ? deployArguments
+      : [...deployArguments, "--config", appConfigPath];
+    process.exitCode = await deploy(args);
   } catch (error) {
     console.error(`[deploy] ${error.message}`);
     process.exitCode = 1;

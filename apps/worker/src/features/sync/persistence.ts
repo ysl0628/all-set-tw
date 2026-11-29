@@ -1,6 +1,8 @@
 import {
   captureStagedActivityBefore,
   captureStagedActivityAfter,
+  removeDuplicateTdccReportActivity,
+  stagedReportedDuplicateTdccTradeSql,
 } from "./reports/activity-capture";
 import {
   createDrizzle,
@@ -124,6 +126,10 @@ const ENTITY_CONFIG: Record<SyncEntityType, EntityConfig> = {
       "inactive_at",
       "bank_code",
       "account_last4",
+      "autopay_status",
+      "autopay_bank_code",
+      "autopay_account_last4",
+      "autopay_account_source_id",
       "raw_payload",
       "created_at",
       "updated_at",
@@ -142,6 +148,10 @@ const ENTITY_CONFIG: Record<SyncEntityType, EntityConfig> = {
       "inactive_at",
       "bank_code",
       "account_last4",
+      "autopay_status",
+      "autopay_bank_code",
+      "autopay_account_last4",
+      "autopay_account_source_id",
       "raw_payload",
       "updated_at",
     ],
@@ -202,6 +212,8 @@ const ENTITY_CONFIG: Record<SyncEntityType, EntityConfig> = {
       "counterparty",
       "status",
       "transfer_peer_id",
+      "card_last4",
+      "card_name",
       "raw_payload",
       "created_at",
       "updated_at",
@@ -216,6 +228,8 @@ const ENTITY_CONFIG: Record<SyncEntityType, EntityConfig> = {
       "counterparty",
       "status",
       "transfer_peer_id",
+      "card_last4",
+      "card_name",
       "raw_payload",
       "updated_at",
     ],
@@ -262,9 +276,14 @@ const ENTITY_CONFIG: Record<SyncEntityType, EntityConfig> = {
       "asset_type",
       "symbol",
       "name",
+      "broker_no",
+      "broker_account",
+      "market",
       "quantity",
       "market_value",
       "cash_balance",
+      "cost_basis",
+      "unrealized_pnl",
       "currency",
       "as_of_date",
       "raw_payload",
@@ -276,9 +295,14 @@ const ENTITY_CONFIG: Record<SyncEntityType, EntityConfig> = {
       "asset_type",
       "symbol",
       "name",
+      "broker_no",
+      "broker_account",
+      "market",
       "quantity",
       "market_value",
       "cash_balance",
+      "cost_basis",
+      "unrealized_pnl",
       "currency",
       "raw_payload",
       "updated_at",
@@ -304,6 +328,7 @@ const ENTITY_CONFIG: Record<SyncEntityType, EntityConfig> = {
       "quantity",
       "price",
       "amount",
+      "realized_pnl",
       "currency",
       "raw_payload",
       "created_at",
@@ -324,6 +349,7 @@ const ENTITY_CONFIG: Record<SyncEntityType, EntityConfig> = {
       "quantity",
       "price",
       "amount",
+      "realized_pnl",
       "currency",
       "raw_payload",
       "updated_at",
@@ -437,6 +463,13 @@ export async function promoteStagedSyncWrite(
             ),
         ]
       : []),
+    ...ENTITY_ORDER.filter(
+      (entityType) =>
+        entityTypes.has(entityType) &&
+        ENTITY_CONFIG[entityType].conflictColumns.includes("account_id"),
+    ).map((entityType) =>
+      followMovedAccountStatement(db, input.runId, entityType),
+    ),
     ...(input.beforePromoteStatements ?? []),
   ];
   const countResultOffset = beforePromoteStatements.length;
@@ -458,6 +491,9 @@ export async function promoteStagedSyncWrite(
     ...promotionStatements,
     ...(input.afterPromoteStatements ?? []),
     ...captureStagedActivityAfter(db, input.runId),
+    ...(entityTypes.has("investment_transaction")
+      ? removeDuplicateTdccReportActivity(db)
+      : []),
     ...(input.finalizeStatements ?? []),
     db
       .prepare("DELETE FROM sync_write_staging WHERE run_id = ?")
@@ -517,6 +553,30 @@ export async function persistStagedSyncWrite(
   }
 }
 
+/**
+ * id 由寫入當下的帳戶組成，但對帳（例如單卡摘要帳戶併回實體卡）會把既有資料
+ * 搬到別的帳戶而保留 id。來源再次送出相同 id 時沿用既有列目前的帳戶，
+ * 讓計數、活動擷取與 upsert 都對到同一列，而不是新增後撞上 id 主鍵。
+ */
+function followMovedAccountStatement(
+  db: D1Database,
+  runId: string,
+  entityType: SyncEntityType,
+) {
+  const { table } = ENTITY_CONFIG[entityType];
+  return db
+    .prepare(
+      `UPDATE sync_write_staging
+       SET payload = json_set(payload, '$.account_id', target.account_id)
+       FROM ${table} target
+       WHERE sync_write_staging.run_id = ?
+         AND sync_write_staging.entity_type = ?
+         AND target.id = json_extract(sync_write_staging.payload, '$.id')
+         AND target.account_id IS NOT json_extract(sync_write_staging.payload, '$.account_id')`,
+    )
+    .bind(runId, entityType);
+}
+
 function newRecordCountStatement(
   db: D1Database,
   runId: string,
@@ -539,7 +599,12 @@ function newRecordCountStatement(
            SELECT 1
            FROM ${config.table} target
            WHERE ${conflictMatch}
-         )`,
+         )${
+           // 報告已列過永豐那筆的集保買賣不算新增。
+           entityType === "investment_transaction"
+             ? ` AND NOT COALESCE(${stagedReportedDuplicateTdccTradeSql("staging.payload")}, 0)`
+             : ""
+         }`,
     )
     .bind(runId, entityType);
 }
@@ -562,8 +627,17 @@ function promotionStatement(
             AND date(invoices.invoice_date, '+8 hours') = excluded.invoice_date
           THEN invoices.invoice_date ELSE excluded.invoice_date END`;
       if (entityType === "credit_card_bill") {
-        if (column === "paid_amount")
-          return "paid_amount = COALESCE(excluded.paid_amount, credit_card_bills.paid_amount)";
+        // Partial bill responses must not erase previously confirmed fields.
+        if (
+          [
+            "statement_amount",
+            "minimum_payment",
+            "paid_amount",
+            "payment_due_date",
+            "statement_closing_date",
+          ].includes(column)
+        )
+          return `${column} = COALESCE(excluded.${column}, credit_card_bills.${column})`;
         if (column === "is_paid")
           return `is_paid = CASE
             WHEN credit_card_bills.is_paid = 1 OR excluded.is_paid = 1 THEN 1
@@ -572,6 +646,11 @@ function promotionStatement(
       }
       if (entityType === "bank_account" && column === "currency")
         return "currency = COALESCE(NULLIF(excluded.currency, ''), bank_accounts.currency)";
+      if (entityType === "bank_account" && column.startsWith("autopay_"))
+        // 來源本次沒取得扣款帳戶時整組保留；有明確結果（含未設定）時整組覆寫，
+        // 避免新舊銀行代碼與末四碼混在一起。
+        return `${column} = CASE WHEN excluded.autopay_status IS NULL
+          THEN bank_accounts.${column} ELSE excluded.${column} END`;
       if (
         entityType === "bank_account" &&
         [

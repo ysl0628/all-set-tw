@@ -1,5 +1,6 @@
 import { postedPageReachedCutoff, syncCutoffDate } from "./protocol";
 import type { HsbcCardPayloads } from "./protocol";
+import type { SourceSyncError, SourceSyncErrorSource } from "../sync-error";
 
 // Observed in the official card web bundle (card.hsbc.com.tw) on 2026-10-03.
 // This is an internal web BFF, not a published developer API.
@@ -36,7 +37,7 @@ export type HsbcOperation =
   | "unposted_transactions"
   | "posted_transactions";
 
-export class HsbcApiError extends Error {
+export class HsbcApiError extends Error implements SourceSyncErrorSource {
   constructor(
     public readonly kind: HsbcErrorKind,
     public readonly operation?: HsbcOperation,
@@ -45,6 +46,10 @@ export class HsbcApiError extends Error {
   ) {
     super(`匯豐信用卡 API：${kind}`);
     this.name = "HsbcApiError";
+  }
+
+  toSyncError(): SourceSyncError {
+    return { status: 502, code: "HSBC_CONNECTION_FAILED" };
   }
 }
 

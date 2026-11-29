@@ -4,7 +4,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "prebuild": "node ../../scripts/prepare-cloudflare-build.mjs",
     "build": "npm run typecheck && vite build",
     "format": "prettier --write . --ignore-path ../../.prettierignore",
     "format:check": "prettier --check . --ignore-path ../../.prettierignore",
@@ -17,7 +16,7 @@
   "dependencies": {
     "@lucide/svelte": "^1.24.0",
     "@taiwan-fin-hub/shared": "0.1.0",
-    "@tanstack/svelte-query": "^5.90.2",
+    "@tanstack/svelte-query": "^6.3.5",
     "bits-ui": "^2.18.1",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",

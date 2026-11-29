@@ -1,9 +1,12 @@
 export const queryKeys = {
+  releases: ["releases"] as const,
   runtime: ["runtime"] as const,
   summary: ["summary"] as const,
   bank: ["bank"] as const,
   bankAccounts: ["bank", "accounts"] as const,
   bankRange: (from: string, to: string) => ["bank", "range", from, to] as const,
+  bankTransactions: (ids: readonly string[]) =>
+    ["bank", "transactions", ...ids] as const,
   bills: ["creditCardBills"] as const,
   billsRange: (from: string, to: string) =>
     ["creditCardBills", "range", from, to] as const,
@@ -31,6 +34,9 @@ export const queryKeys = {
   notifications: ["notifications"] as const,
   classificationCategories: ["classification-categories"] as const,
   classificationRules: ["classification-rules"] as const,
+  aiClassification: ["ai-classification"] as const,
+  mcpAuthStatus: ["mcp-auth-status"] as const,
   connectorSettings: (id: string) => ["connector-settings", id] as const,
+  connectorDataSummary: (id: string) => ["connector-data-summary", id] as const,
   manualAssetHistory: (id: string) => ["manualAssetHistory", id] as const,
 };

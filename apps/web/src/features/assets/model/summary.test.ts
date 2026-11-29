@@ -50,6 +50,38 @@ describe("calculateAssetSummary", () => {
     expect(summary.institutionGroups[0]?.hasUnknownCardBalance).toBe(true);
   });
 
+  it("存款依實體帳戶計數：同帳號多幣別算一個，末四碼相同但同幣別的帳戶分開", () => {
+    const deposit = (
+      id: string,
+      connectorId: string,
+      accountLast4: string,
+      currency: string,
+    ) => ({
+      id,
+      connectorId,
+      sourceId: id,
+      accountType: "savings",
+      accountLast4,
+      balance: 0,
+      currency,
+    });
+    const summary = calculateAssetSummary({
+      bank: {
+        accounts: [
+          deposit("usd", "sinopac", "2366", "USD"),
+          deposit("jpy", "sinopac", "2366", "JPY"),
+          deposit("twd-a", "ctbc", "1234", "TWD"),
+          deposit("twd-b", "ctbc", "1234", "TWD"),
+        ],
+        transactions: [],
+      },
+      investments: [],
+      manualAssets: [],
+      rates: [],
+    });
+    expect(summary.depositAccountCount).toBe(3);
+  });
+
   it("counts credit-card overpayments toward net worth instead of debt", () => {
     const summary = calculateAssetSummary({
       bank: {
@@ -114,10 +146,22 @@ describe("calculateAssetSummary", () => {
       investments: [
         {
           id: "investment",
+          connectorId: "tdcc",
+          sourceId: "investment",
           assetType: "stock",
           name: "測試持倉",
           marketValue: 10_000,
           currency: "TWD",
+          asOfDate: "2026-07-22",
+        },
+        {
+          id: "btc",
+          connectorId: "binance",
+          sourceId: "BTC",
+          assetType: "crypto",
+          name: "BTC",
+          marketValue: 50,
+          currency: "USD",
           asOfDate: "2026-07-22",
         },
       ],
@@ -136,8 +180,12 @@ describe("calculateAssetSummary", () => {
     });
 
     expect(summary.bankTotal).toBe(3_000);
+    // 加密貨幣與證券投資分開加總，總資產與淨資產仍包含兩者。
+    expect(summary.investmentTotal).toBe(10_000);
+    expect(summary.cryptoTotal).toBe(1_500);
+    expect(summary.grossAssets).toBe(20_500);
     expect(summary.cardDebt).toBe(2_000);
-    expect(summary.netWorth).toBe(17_000);
+    expect(summary.netWorth).toBe(18_500);
     expect(summary.institutionGroups).toHaveLength(1);
     expect(summary.institutionGroups[0]).toMatchObject({
       key: "bank:808",
@@ -345,6 +393,8 @@ describe("calculateAssetSummary", () => {
         investments: [
           {
             id: "investment",
+            connectorId: "tdcc",
+            sourceId: "investment",
             assetType: "stock",
             name: "外幣持倉",
             marketValue: 0,

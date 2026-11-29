@@ -1,3 +1,4 @@
+import { depositAccountName } from "../deposit-account-name";
 import type {
   BankAccount,
   BankBalanceSnapshot,
@@ -7,6 +8,7 @@ import type {
 import forge from "node-forge";
 import { z } from "zod";
 import { isNoCreditCardMessage } from "../credit-card-status";
+import { creditCardLiabilityBalance } from "../credit-card-liability";
 
 /** 第一銀行網路銀行瀏覽器工作階段設定；機密欄位由 Worker 加密保存。 */
 export const firstbankConfigSchema = z.object({
@@ -285,11 +287,14 @@ function parseDepositOverviewHtml(
     bankAccounts: uniqueAccounts.map((account) => ({
       sourceId: account.sourceId,
       institutionName: "第一銀行",
-      accountName:
+      accountName: depositAccountName(
+        account.accountName,
+        account.accountLast4,
         account.accountName ||
-        (account.accountLast4
-          ? `第一銀行存款末四碼 ${account.accountLast4}`
-          : "第一銀行存款帳戶"),
+          (account.accountLast4
+            ? `第一銀行存款末四碼 ${account.accountLast4}`
+            : "第一銀行存款帳戶"),
+      ),
       accountType: account.accountType,
       currency: account.currency,
       raw: {
@@ -845,20 +850,20 @@ function parseCreditCards(
     );
     const statementAmount = currentBill?.statementAmount ?? 0;
     const paidAmount = currentBill?.paidAmount ?? 0;
-    const liability = Math.max(
-      statementAmount - paidAmount + pendingLiability,
-      0,
+    const balance = creditCardLiabilityBalance(
+      statementAmount - paidAmount,
+      pendingLiability,
     );
     if (!currentBill && pendingForCard.length === 0) continue;
     const accountId = cardAccountId(cardKey);
     snapshots.push({
       accountId,
       sourceId: `snapshot:firstbank:card:${stableHash(`${cardKey}:${asOfAt.slice(0, 10)}`)}`,
-      balance: -Math.abs(liability),
+      balance,
       statementBalance: currentBill?.statementAmount,
       paymentDueDate: currentBill?.paymentDueDate,
       statementClosingDate: currentBill?.statementClosingDate,
-      noPaymentNeeded: liability === 0,
+      noPaymentNeeded: balance >= 0,
       currency: metadata.currency,
       asOfAt,
       raw: {
@@ -1251,7 +1256,7 @@ function extractAccountIdentity(value: unknown) {
   const token = candidate.replace(/\s+/g, "");
   const nickname = text
     .replace(candidate, " ")
-    .replace(/[()（）【】\[\]：:|]/g, " ")
+    .replace(/[()（）【】[\]：:|]/g, " ")
     .replace(
       /帳號與暱稱|帳號|暱稱|account\s*and\s*nickname|account\s*\/?\s*nickname|nickname|account(?:\s*(?:no\.?|number))?/gi,
       " ",
@@ -1310,7 +1315,7 @@ function numberValue(value: unknown): number | undefined {
     negative = true;
     text = text.slice(1, -1);
   }
-  if (/-$/.test(text)) {
+  if (text.endsWith("-")) {
     negative = true;
     text = text.slice(0, -1);
   }
@@ -1501,7 +1506,7 @@ function isNoDataText(value: string) {
 }
 
 function isDash(value: unknown) {
-  return /^[\-—–－﹣]+$/.test(stripTags(String(value ?? "")).trim());
+  return /^[-—–－﹣]+$/.test(stripTags(String(value ?? "")).trim());
 }
 
 function stripTags(value: string) {

@@ -4,6 +4,7 @@ import {
   activityCashAmountTwd,
   activityCashFlow,
   activityDisplayAmount,
+  activityFlowTotalTwd,
   buildActivityCategorySlices,
 } from "./chart";
 import type { ActivityItem } from "./types";
@@ -52,6 +53,7 @@ describe("activity category chart", () => {
       source: "card",
       amount: 63,
       category: "購物",
+      categoryId: "shopping",
       title: "信用卡消費折抵_樂購蝦皮－daniel0329",
     });
 
@@ -64,8 +66,30 @@ describe("activity category chart", () => {
         category: "購物",
         amount: 63,
         percentage: 100,
-        color: "#3e6f7c",
+        color: "#a45c78",
       },
     ]);
+  });
+
+  it("退費從同分類支出扣除；只有退費的分類不畫扇形但仍扣減總額", () => {
+    const items = [
+      item({ source: "card", amount: -1_000, category: "交通" }),
+      item({ source: "card", amount: 900, category: "交通", refund: true }),
+      item({ source: "card", amount: -500, category: "餐飲" }),
+      item({ source: "card", amount: 200, category: "購物", refund: true }),
+    ];
+
+    expect(activityCashFlow(items[1])).toBe("expense");
+    expect(buildActivityCategorySlices(items, "income", {})).toEqual([]);
+    expect(
+      buildActivityCategorySlices(items, "expense", {}).map(
+        ({ category, amount }) => [category, amount],
+      ),
+    ).toEqual([
+      ["餐飲", 500],
+      ["交通", 100],
+    ]);
+    expect(activityFlowTotalTwd(items, "expense", {})).toBe(400);
+    expect(activityFlowTotalTwd(items, "income", {})).toBe(0);
   });
 });

@@ -10,7 +10,7 @@ import {
   resolveMonthDateRange,
 } from "../../platform/month-range";
 import { validationHook } from "../../platform/validation";
-import { searchActivity } from "./search-service";
+import { activitySearchCursorSchema, searchActivity } from "./search-service";
 import { listInvoiceTransactionPreferences } from "./repository";
 import {
   keepInvoiceSeparate,
@@ -40,7 +40,9 @@ function registerActivityRoutes(api: Hono<AppBindings>) {
           q: z.string().trim().min(1).max(200),
           from: z.string().date().optional(),
           to: z.string().date().optional(),
-          source: z.enum(["all", "bank", "card", "invoice"]).optional(),
+          source: z
+            .enum(["all", "bank", "card", "invoice", "manual"])
+            .optional(),
           flow: z.enum(["all", "income", "expense"]).optional(),
           category: z.string().max(100).optional(),
         })
@@ -53,12 +55,7 @@ function registerActivityRoutes(api: Hono<AppBindings>) {
     async (c) => {
       const { cursor } = parseKeysetPagination(
         c.req.query(),
-        z.object({
-          id: z.string().min(1),
-          source: z.enum(["bank", "card", "invoice", "investment"]),
-          date: z.string().min(1).max(64),
-          dateHasTime: z.boolean().optional(),
-        }),
+        activitySearchCursorSchema,
         30,
       );
       return c.json(
@@ -128,7 +125,7 @@ function mappingError(error: unknown) {
   if (error instanceof MappingDateMismatchError)
     return jsonError(
       "MAPPING_DATE_MISMATCH",
-      "Invoice and bank transaction must be on the same day.",
+      "Bank transaction must be on the invoice date, or from 14 days before to 45 days after it with the same amount.",
       400,
     );
   if (error instanceof MappingTransactionNotExpenseError)
