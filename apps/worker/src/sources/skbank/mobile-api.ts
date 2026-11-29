@@ -31,7 +31,7 @@ const TRANSACTION_DETAILS_PATH = "/api/v1/Account/FetchTransactionDetails";
 const FOREIGN_TRANSACTION_DETAILS_PATH =
   "/api/v1/Account/FetchForeignCurrencyTransactionDetails";
 const LOGOUT_PATH = "/api/v1/Authentication/Logout";
-const SKBANK_APP_VERSION = "5.8.8";
+const SKBANK_APP_VERSION = "5.9.0";
 const APP_VERSION_PATTERN = /^\d{1,3}(?:\.\d{1,3}){1,3}$/;
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 512 * 1024;
