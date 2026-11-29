@@ -38,6 +38,12 @@ describe("台新臺外幣活存", () => {
       "USD",
       "JPY",
     ]);
+    // 帳戶名稱以銀行提供的帳戶種類加末四碼，方便分辨同銀行的多個帳戶。
+    expect(data.bankAccounts.map((row) => row.accountName)).toEqual([
+      expect.stringMatching(/^綜合存款 末四碼 \d{4}$/),
+      expect.stringMatching(/^外幣綜合存款 末四碼 \d{4}$/),
+      expect.stringMatching(/^外幣綜合存款 末四碼 \d{4}$/),
+    ]);
     expect(data.bankBalanceSnapshots.map((row) => row.balance)).toEqual([
       2000, 125.25, 0,
     ]);
@@ -104,6 +110,35 @@ describe("台新臺外幣活存", () => {
       authorizedAt: "2026-10-05T09:30:00+08:00",
       postedDate: "2026-10-06",
     });
+  });
+
+  it("外幣存入與支出皆為 - 的零元存款息記為存入 0，臺幣兩欄皆為 - 仍失敗", () => {
+    // 2026/10/31 實際回應：餘額 1.59 美元的存款息，DRWAMT 與 DEPAMT 皆為 "-"。
+    const interest = {
+      TRANSACTION_DATE_TIME: "20261031025318000",
+      TRANSACTION_DATE_TIME_DSC: "2026/10/31 02:53",
+      TX_DATE: "2026/11/02",
+      CCY_CODE: "USD",
+      DRWAMT: "-",
+      DEPAMT: "-",
+      ACCT_BAL: "1.59",
+      REMARKS: "存款息",
+    };
+    expect(
+      parseTaishinFxDepositTransactions(
+        { error: null, data: { TRANS_DETAILS: [interest] } },
+        FX_ACCOUNT,
+        "USD",
+      ),
+    ).toMatchObject([
+      { amount: 0, description: "存入 · 存款息", raw: { balance: 1.59 } },
+    ]);
+    const twd = structuredClone(twdTransactions);
+    twd.OUTPUTDATA.userList[0].txnamtOut = "-";
+    twd.OUTPUTDATA.userList[0].txnamtIn = "-";
+    expect(() => parseTaishinTwdDepositTransactions(twd, TWD_ACCOUNT)).toThrow(
+      "交易方向",
+    );
   });
 
   it("月底仍查完整三個月，外幣沿用官方初始化與各幣別查詢", async () => {

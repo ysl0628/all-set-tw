@@ -1,3 +1,4 @@
+import type { SourceSyncError, SourceSyncErrorSource } from "../sync-error";
 import type { SyncResult } from "../types";
 import {
   BrowserRunCapacityError,
@@ -39,6 +40,14 @@ const OVERVIEW_PATH = `${API_ROOT}/web4/rb0760/getCardOverviewData`;
 const BILL_PATH = `${API_ROOT}/web4/rb0708rwd/init`;
 const REALTIME_PATH = `${API_ROOT}/web4/rb0708rwd/queryRealTime`;
 const UNBILLED_PATH = `${API_ROOT}/web4/rb0708rwd/qryUnposted`;
+// Online banking may list a deposit account it cannot query, such as a
+// securities settlement account or an account seen by a query-only member.
+// The per-account balance and FX detail queries then answer EBF0015.
+const DEPOSIT_NO_PERMISSION_PATHS = [
+  `${API_ROOT}/web1/rb0101/query`,
+  `${API_ROOT}/web2/rb0800/getRB08000100QueryRealtimeBalance`,
+  `${API_ROOT}/web2/rb0802/getRB08020100ForeignTranDetail`,
+];
 export const TAISHIN_AUTO_LOGIN_ATTEMPTS = 3;
 const TAISHIN_AUTO_OCR_ATTEMPTS = 6;
 const CAPTCHA_KEEP_ALIVE_MS = 150_000;
@@ -48,6 +57,7 @@ const CAPTCHA_IMAGE_SELECTOR = "img._field_item__verify-code";
 const CAPTCHA_IMAGE_PATH = `${API_ROOT}/web/shuffle/NonSessionShuffle`;
 const CAPTCHA_TOKEN_PATH = `${API_ROOT}/web/login/getToken`;
 const LOGIN_RESULT_ATTEMPTS = 10;
+const LOGIN_FRAME_ATTEMPTS = 3;
 const LOGIN_RESULT_POLL_MS = 500;
 const POST_LOGIN_PAGE_TIMEOUT_MS = 15_000;
 const REQUIRED_API_TIMEOUT_MS = 8_000;
@@ -107,10 +117,17 @@ const TAISHIN_SYNC_STAGE_LABELS: Record<TaishinSyncStage, string> = {
   export_session: "保存登入 session",
 };
 
-export class TaishinVerificationRequiredError extends Error {
+export class TaishinVerificationRequiredError
+  extends Error
+  implements SourceSyncErrorSource
+{
   constructor(message: string) {
     super(message);
     this.name = "TaishinVerificationRequiredError";
+  }
+
+  toSyncError(): SourceSyncError {
+    return { status: 400, code: "USER_ACTION_REQUIRED", needsUserAction: true };
   }
 }
 
@@ -135,7 +152,10 @@ class TaishinLoginOutcomeUnknownError extends TaishinVerificationRequiredError {
   }
 }
 
-export class TaishinConnectionError extends Error {
+export class TaishinConnectionError
+  extends Error
+  implements SourceSyncErrorSource
+{
   constructor(
     message: string,
     readonly sessionCookies?: string,
@@ -145,6 +165,10 @@ export class TaishinConnectionError extends Error {
     super(message);
     this.name = "TaishinConnectionError";
     if (cause !== undefined) this.cause = cause;
+  }
+
+  toSyncError(): SourceSyncError {
+    return { status: 502, code: "TAISHIN_CONNECTION_FAILED" };
   }
 }
 
@@ -173,6 +197,15 @@ class TaishinCaptchaUnavailableError extends TaishinConnectionError {
   }
 }
 
+// The bank can rebuild the login iframe at any time. Thrown only before a
+// login request is submitted, so reopening the form never resends credentials.
+class TaishinLoginFrameDetachedError extends TaishinCaptchaUnavailableError {
+  constructor(cause?: unknown) {
+    super("台新登入頁在登入前重新載入，請稍後再試。", cause);
+    this.name = "TaishinLoginFrameDetachedError";
+  }
+}
+
 class TaishinTransientConnectionError extends TaishinConnectionError {
   constructor(message: string) {
     super(message);
@@ -180,13 +213,24 @@ class TaishinTransientConnectionError extends TaishinConnectionError {
   }
 }
 
-export class TaishinBrowserCapacityError extends Error {
+export class TaishinBrowserCapacityError
+  extends Error
+  implements SourceSyncErrorSource
+{
   constructor(
     message: string,
     readonly retryAfterSeconds = 20,
   ) {
     super(message);
     this.name = "TaishinBrowserCapacityError";
+  }
+
+  toSyncError(): SourceSyncError {
+    return {
+      status: 429,
+      code: "TAISHIN_BROWSER_BUSY",
+      retryAfterSeconds: this.retryAfterSeconds,
+    };
   }
 }
 
@@ -238,7 +282,15 @@ export function createTaishinConnector(
           }
           assertCaptcha(config.captcha, config.captchaDigitCount ?? 6);
           pageContext = await findLoginFrame(page);
-          await submitLogin(pageContext, config.captcha, "manual", page);
+          try {
+            await submitLogin(pageContext, config.captcha, "manual", page);
+          } catch (error) {
+            if (!(error instanceof TaishinLoginFrameDetachedError)) throw error;
+            // The preserved form is gone, and so is the CAPTCHA the user read.
+            throw new TaishinVerificationRequiredError(
+              "台新登入頁已重新載入，請重新取得驗證碼。",
+            );
+          }
           loggedIn = true;
         } else {
           const prepared = await prepareBrowserLoginWithRetry({
@@ -438,6 +490,7 @@ async function loginWithOcr(
   let ocrAttempts = 0;
   let loginRequests = 0;
   let loginFrame: BrowserPage | undefined;
+  let frameReopens = 0;
   const recognizedImageHashes = new Set<string>();
   while (
     ocrAttempts < TAISHIN_AUTO_OCR_ATTEMPTS &&
@@ -506,6 +559,16 @@ async function loginWithOcr(
     } catch (error) {
       if (error instanceof TaishinCaptchaRejectedError) {
         outcome = captchaValid ? "captcha_rejected" : "ocr_invalid";
+      } else if (
+        error instanceof TaishinCaptchaUnavailableError &&
+        (error instanceof TaishinLoginFrameDetachedError ||
+          isFrameDetached(loginFrame)) &&
+        frameReopens < LOGIN_FRAME_ATTEMPTS - 1
+      ) {
+        // Nothing was submitted on the replaced frame; reopen the login form.
+        frameReopens += 1;
+        loginFrame = undefined;
+        outcome = "frame_detached";
       } else {
         if (error instanceof TaishinCredentialRejectedError) {
           outcome = "credential_rejected";
@@ -812,7 +875,7 @@ async function postJson(
     },
     { path, body, timeoutMs },
   );
-  const endpoint = path.split("/").at(-1) ?? path;
+  const endpoint = taishinEndpointLabel(path);
   if (diagnostic) {
     Object.assign(diagnostic, {
       httpStatus: response.status,
@@ -870,6 +933,8 @@ async function postJson(
         throw new TaishinVerificationRequiredError(
           "台新銀行 session 已失效，需要重新登入。",
         );
+      if (isDepositNoPermission(path, detail))
+        throw new TaishinDepositNoPermissionError();
       if (
         [REALTIME_PATH, UNBILLED_PATH].includes(path) &&
         isTaishinNoConsumption(payload.error)
@@ -891,7 +956,6 @@ async function postJson(
         )
       )
         throw new TaishinNoCreditCardError();
-      const endpoint = path.split("/").at(-1) ?? path;
       throw new TaishinConnectionError(
         `台新銀行 API ${endpoint} 回傳錯誤${detail ? `：${detail}` : ""}。`,
       );
@@ -907,9 +971,7 @@ async function postJson(
         throw new TaishinVerificationRequiredError(
           "台新銀行 session 已失效，需要重新登入。",
         );
-      // Online banking may list an account whose live balance it cannot
-      // query, such as a securities settlement account; it answers EBF0015.
-      if (path.endsWith("/web1/rb0101/query") && detail.startsWith("(EBF0015)"))
+      if (isDepositNoPermission(path, detail))
         throw new TaishinDepositNoPermissionError();
       throw new TaishinConnectionError(
         `台新銀行 API ${endpoint} 回傳錯誤${detail ? `：${detail}` : ""}。`,
@@ -924,6 +986,20 @@ async function postJson(
     if (diagnostic) diagnostic.validJson = false;
     throw new TaishinConnectionError("台新銀行 API 回應格式無效。");
   }
+}
+
+function isDepositNoPermission(path: string, detail: string) {
+  return (
+    DEPOSIT_NO_PERMISSION_PATHS.includes(path) && detail.startsWith("(EBF0015)")
+  );
+}
+
+// Sync errors redact 24+ character tokens, which would hide names such as
+// getRB08000100QueryRealtimeBalance. Show the program id and a short action
+// instead, e.g. "rb0800 QueryRealtimeBalance".
+function taishinEndpointLabel(path: string) {
+  const [program = "", action = path] = path.split("/").slice(-2);
+  return `${program} ${action.replace(/^getRB\d{8}/, "")}`.trim();
 }
 
 function browserFetchErrorDetail(name: string, message: string) {
@@ -951,126 +1027,145 @@ async function openLoginAndFill(
     timeout: 30_000,
   });
   reportStage?.("form");
-  const frame = await findLoginFrame(page);
+  let frame = await findLoginFrame(page);
   if (await isLoggedIn(frame)) return frame;
 
-  const selectors = await frame.evaluate(
-    (values: { userId: string; account: string; password: string }) => {
-      const inputs = Array.from(
-        document.querySelectorAll<HTMLInputElement>("input"),
-      );
-      const renderedInputs = inputs.filter((input) => {
-        const rect = input.getBoundingClientRect();
-        return (
-          !input.disabled &&
-          input.type !== "hidden" &&
-          rect.width > 0 &&
-          rect.height > 0
+  const fillLoginForm = (target: BrowserPage) =>
+    target.evaluate(
+      (values: { userId: string; account: string; password: string }) => {
+        const inputs = Array.from(
+          document.querySelectorAll<HTMLInputElement>("input"),
         );
-      });
-      const candidateInputs =
-        renderedInputs.length >= 4
-          ? renderedInputs
-          : inputs.filter(
-              (input) => !input.disabled && input.type !== "hidden",
-            );
-      const labelText = (input: HTMLInputElement) => {
-        const explicit = input.id
-          ? document.querySelector<HTMLLabelElement>(
-              `label[for="${CSS.escape(input.id)}"]`,
-            )?.innerText
-          : "";
-        const parentText = input.parentElement?.innerText ?? "";
-        const localParent = parentText.length <= 20 ? parentText : "";
-        return [
-          input.id,
-          input.name,
-          input.placeholder,
-          input.getAttribute("aria-label"),
-          input.getAttribute("aria-placeholder"),
-          explicit,
-          input.closest("label")?.innerText,
-          localParent,
-        ]
-          .filter(Boolean)
-          .join(" ");
-      };
-      const mark = (input: HTMLInputElement | undefined, field: string) => {
-        if (!input) return "";
-        input.dataset.taishinField = field;
-        return `input[data-taishin-field="${field}"]`;
-      };
-      const setValue = (input: HTMLInputElement | undefined, value: string) => {
-        if (!input || !value) return;
-        input.focus();
-        const setter = Object.getOwnPropertyDescriptor(
-          window.HTMLInputElement.prototype,
-          "value",
-        )?.set;
-        setter?.call(input, value);
-        if (input.value !== value) input.value = value;
-        input.dispatchEvent(
-          new InputEvent("input", {
-            bubbles: true,
-            composed: true,
-            data: value,
-            inputType: "insertText",
-          }),
-        );
-        input.dispatchEvent(new Event("change", { bubbles: true }));
-      };
-      const find = (pattern: RegExp) =>
-        candidateInputs.find((input) => pattern.test(labelText(input)));
-      const password =
-        find(/使用者密碼|password|passwd/i) ??
-        candidateInputs.find((input) => input.type === "password");
-      const captcha =
-        find(/驗證碼|captcha|validate|check.?code/i) ??
-        candidateInputs.find(
+        const renderedInputs = inputs.filter((input) => {
+          const rect = input.getBoundingClientRect();
+          return (
+            !input.disabled &&
+            input.type !== "hidden" &&
+            rect.width > 0 &&
+            rect.height > 0
+          );
+        });
+        const candidateInputs =
+          renderedInputs.length >= 4
+            ? renderedInputs
+            : inputs.filter(
+                (input) => !input.disabled && input.type !== "hidden",
+              );
+        const labelText = (input: HTMLInputElement) => {
+          const explicit = input.id
+            ? document.querySelector<HTMLLabelElement>(
+                `label[for="${CSS.escape(input.id)}"]`,
+              )?.innerText
+            : "";
+          const parentText = input.parentElement?.innerText ?? "";
+          const localParent = parentText.length <= 20 ? parentText : "";
+          return [
+            input.id,
+            input.name,
+            input.placeholder,
+            input.getAttribute("aria-label"),
+            input.getAttribute("aria-placeholder"),
+            explicit,
+            input.closest("label")?.innerText,
+            localParent,
+          ]
+            .filter(Boolean)
+            .join(" ");
+        };
+        const mark = (input: HTMLInputElement | undefined, field: string) => {
+          if (!input) return "";
+          input.dataset.taishinField = field;
+          return `input[data-taishin-field="${field}"]`;
+        };
+        const setValue = (
+          input: HTMLInputElement | undefined,
+          value: string,
+        ) => {
+          if (!input || !value) return;
+          input.focus();
+          const setter = Object.getOwnPropertyDescriptor(
+            window.HTMLInputElement.prototype,
+            "value",
+          )?.set;
+          setter?.call(input, value);
+          if (input.value !== value) input.value = value;
+          input.dispatchEvent(
+            new InputEvent("input", {
+              bubbles: true,
+              composed: true,
+              data: value,
+              inputType: "insertText",
+            }),
+          );
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+        };
+        const find = (pattern: RegExp) =>
+          candidateInputs.find((input) => pattern.test(labelText(input)));
+        const password =
+          find(/使用者密碼|password|passwd/i) ??
+          candidateInputs.find((input) => input.type === "password");
+        const captcha =
+          find(/驗證碼|captcha|validate|check.?code/i) ??
+          candidateInputs.find(
+            (input) =>
+              input !== password &&
+              input.maxLength >= 4 &&
+              input.maxLength <= 8 &&
+              (input.inputMode === "numeric" || input.pattern.includes("\\d")),
+          ) ??
+          candidateInputs.at(-1);
+        const identityInputs = candidateInputs.filter(
           (input) =>
             input !== password &&
-            input.maxLength >= 4 &&
-            input.maxLength <= 8 &&
-            (input.inputMode === "numeric" || input.pattern.includes("\\d")),
-        ) ??
-        candidateInputs.at(-1);
-      const identityInputs = candidateInputs.filter(
-        (input) =>
-          input !== password &&
-          input !== captcha &&
-          ["", "text", "tel"].includes(input.type),
-      );
-      const matchedUserId = find(/身分證|統一編號|cust(?:omer)?id/i);
-      const userId =
-        matchedUserId && matchedUserId !== password && matchedUserId !== captcha
-          ? matchedUserId
-          : identityInputs[0];
-      const matchedAccount = find(
-        /使用者代(?:號|碼)|登入代(?:號|碼)|user(?:id|code)/i,
-      );
-      const account =
-        matchedAccount &&
-        matchedAccount !== userId &&
-        matchedAccount !== password &&
-        matchedAccount !== captcha
-          ? matchedAccount
-          : identityInputs.find((input) => input !== userId);
-      setValue(userId, values.userId);
-      setValue(account, values.account);
-      setValue(password, values.password);
-      return {
-        userId: mark(userId, "user-id"),
-        account: mark(account, "account"),
-        password: mark(password, "password"),
-        captcha: mark(captcha, "captcha"),
-      };
-    },
-    {
-      userId: config.userId ?? "",
-      account: config.account ?? "",
-      password: config.password ?? "",
-    },
-  );
+            input !== captcha &&
+            ["", "text", "tel"].includes(input.type),
+        );
+        const matchedUserId = find(/身分證|統一編號|cust(?:omer)?id/i);
+        const userId =
+          matchedUserId &&
+          matchedUserId !== password &&
+          matchedUserId !== captcha
+            ? matchedUserId
+            : identityInputs[0];
+        const matchedAccount = find(
+          /使用者代(?:號|碼)|登入代(?:號|碼)|user(?:id|code)/i,
+        );
+        const account =
+          matchedAccount &&
+          matchedAccount !== userId &&
+          matchedAccount !== password &&
+          matchedAccount !== captcha
+            ? matchedAccount
+            : identityInputs.find((input) => input !== userId);
+        setValue(userId, values.userId);
+        setValue(account, values.account);
+        setValue(password, values.password);
+        return {
+          userId: mark(userId, "user-id"),
+          account: mark(account, "account"),
+          password: mark(password, "password"),
+          captcha: mark(captcha, "captcha"),
+        };
+      },
+      {
+        userId: config.userId ?? "",
+        account: config.account ?? "",
+        password: config.password ?? "",
+      },
+    );
+  let selectors: Awaited<ReturnType<typeof fillLoginForm>>;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      selectors = await fillLoginForm(frame);
+      break;
+    } catch (error) {
+      if (!isFrameDetached(frame)) throw error;
+      if (attempt >= LOGIN_FRAME_ATTEMPTS)
+        throw new TaishinLoginFrameDetachedError(error);
+      frame = await findLoginFrame(page);
+      if (await isLoggedIn(frame)) return frame;
+    }
+  }
   if (
     !selectors.userId ||
     !selectors.account ||
@@ -1087,7 +1182,11 @@ async function openLoginAndCaptureCaptcha(page: Page, config: TaishinConfig) {
   try {
     return { frame, captcha: await captureCaptcha(frame) };
   } catch (error) {
-    if (!(error instanceof TaishinCaptchaUnavailableError)) throw error;
+    if (
+      !(error instanceof TaishinCaptchaUnavailableError) ||
+      error instanceof TaishinLoginFrameDetachedError
+    )
+      throw error;
     return { frame, captcha: await refreshCaptcha(page, frame) };
   }
 }
@@ -1200,6 +1299,7 @@ async function refreshCaptcha(networkPage: Page, frame: BrowserPage) {
     return captcha;
   } catch (error) {
     if (error instanceof TaishinCaptchaUnavailableError) throw error;
+    if (isFrameDetached(frame)) throw new TaishinLoginFrameDetachedError(error);
     throw new TaishinCaptchaUnavailableError(
       "台新驗證碼換圖未完成或圖片尚未就緒，請稍後再試。",
       error,
@@ -1227,6 +1327,19 @@ async function typeInput(page: BrowserPage, selector: string, value: string) {
 }
 
 async function captureCaptcha(page: BrowserPage, expectedSource?: string) {
+  try {
+    return await captureCaptchaImage(page, expectedSource);
+  } catch (error) {
+    if (
+      isFrameDetached(page) &&
+      !(error instanceof TaishinLoginFrameDetachedError)
+    )
+      throw new TaishinLoginFrameDetachedError(error);
+    throw error;
+  }
+}
+
+async function captureCaptchaImage(page: BrowserPage, expectedSource?: string) {
   const imageTarget = {
     selector: CAPTCHA_IMAGE_SELECTOR,
     origin: BANK_ORIGIN,
@@ -1398,7 +1511,12 @@ async function submitLogin(
   try {
     const captchaInput =
       'input[data-taishin-field="captcha"], input[placeholder*="驗證碼"]';
-    await typeInput(page, captchaInput, captcha);
+    await typeInput(page, captchaInput, captcha).catch((error: unknown) => {
+      // Still before the login click, so no request has been submitted.
+      if (isFrameDetached(page))
+        throw new TaishinLoginFrameDetachedError(error);
+      throw error;
+    });
     const loginButton = await page.evaluate(() => {
       const normalize = (value: string | null | undefined) =>
         value?.replace(/\s+/g, "").trim() ?? "";
@@ -1679,6 +1797,10 @@ async function dismissPasswordReminder(
   throw new TaishinConnectionError(
     "台新登入後頁面或密碼提醒尚未就緒，已停止同步。",
   );
+}
+
+function isFrameDetached(page: BrowserPage | undefined) {
+  return page !== undefined && "detached" in page && page.detached === true;
 }
 
 async function findLoginFrame(page: Page): Promise<BrowserPage> {

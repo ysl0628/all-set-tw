@@ -1,3 +1,5 @@
+import { MANUAL_CONNECTOR_ID } from "../api/manual-transactions";
+
 export interface MatchingTransaction {
   id: string;
   connectorId: string;
@@ -9,6 +11,7 @@ export interface MatchingTransaction {
   postedDate?: string | null;
   counterparty?: string | null;
   description?: string | null;
+  excludedFromCalculation?: boolean;
 }
 export interface MatchingInvoice {
   id: string;
@@ -21,6 +24,14 @@ export interface InvoiceTransactionPreference {
   transactionId: string | null;
   decision: "linked" | "separate";
 }
+type ExpenseDayTransaction = Pick<
+  MatchingTransaction,
+  "amount" | "currency" | "accountType" | "authorizedAt" | "postedDate"
+>;
+/** 手動配對時，扣款可晚於發票日的最多天數（金融卡等可能延後扣款）。 */
+export const MANUAL_INVOICE_MATCH_MAX_DAYS = 45;
+/** 手動配對時，刷卡可早於發票日的最多天數（網購等出貨後才開立發票）。 */
+export const MANUAL_INVOICE_MATCH_MAX_EARLY_DAYS = 14;
 const TAIPEI_DAY_FORMATTER = new Intl.DateTimeFormat("en", {
   timeZone: "Asia/Taipei",
   year: "numeric",
@@ -96,8 +107,14 @@ export function matchInvoicesToTransactions<I extends MatchingInvoice>(
       !separateInvoiceIds.has(invoice.id) &&
       !invoiceToTransactionId.has(invoice.id),
   );
+  // 手動記錄的現金移動與餘額調整不是消費；自動配到發票會讓那筆發票跟著排除統計。
   const autoTransactions = transactions.filter(
-    (transaction) => !transactionToInvoice.has(transaction.id),
+    (transaction) =>
+      !transactionToInvoice.has(transaction.id) &&
+      !(
+        transaction.connectorId === MANUAL_CONNECTOR_ID &&
+        transaction.excludedFromCalculation
+      ),
   );
   addAutomaticMatches(
     autoInvoices,
@@ -118,12 +135,14 @@ export function invoiceTransactionCandidates<T extends MatchingTransaction>(
     .filter(
       (transaction) =>
         !unavailableTransactionIds.has(transaction.id) &&
-        isSameDayTwdExpense(transaction, invoice),
+        isManualInvoiceMatchCandidate(transaction, invoice),
     )
     .sort((left, right) => {
       const leftDifference = Math.abs(invoice.amount - Math.abs(left.amount));
       const rightDifference = Math.abs(invoice.amount - Math.abs(right.amount));
       return (
+        Math.abs(invoiceTransactionDayGap(left, invoice)!) -
+          Math.abs(invoiceTransactionDayGap(right, invoice)!) ||
         leftDifference - rightDifference ||
         (left.counterparty ?? left.description ?? left.id).localeCompare(
           right.counterparty ?? right.description ?? right.id,
@@ -131,6 +150,39 @@ export function invoiceTransactionCandidates<T extends MatchingTransaction>(
         )
       );
     });
+}
+
+/**
+ * 台幣支出交易晚於發票日的天數（台北日期，早於發票日為負數）；非台幣支出或日期不明時為 undefined。
+ */
+export function invoiceTransactionDayGap(
+  transaction: ExpenseDayTransaction,
+  invoice: Pick<MatchingInvoice, "invoiceDate">,
+) {
+  const transactionDay = expenseDay(transaction);
+  const invoiceDay = dayNumber(invoice.invoiceDate);
+  return transactionDay == null || invoiceDay == null
+    ? undefined
+    : transactionDay - invoiceDay;
+}
+
+/**
+ * 手動配對接受發票日當天的台幣支出（金額可因折抵不同），
+ * 或發票日前 MANUAL_INVOICE_MATCH_MAX_EARLY_DAYS 天到其後 MANUAL_INVOICE_MATCH_MAX_DAYS 天內
+ * 金額完全相同的台幣支出。
+ */
+export function isManualInvoiceMatchCandidate(
+  transaction: ExpenseDayTransaction,
+  invoice: Pick<MatchingInvoice, "invoiceDate" | "amount">,
+) {
+  const gap = invoiceTransactionDayGap(transaction, invoice);
+  if (gap === 0) return true;
+  return (
+    gap != null &&
+    gap >= -MANUAL_INVOICE_MATCH_MAX_EARLY_DAYS &&
+    gap <= MANUAL_INVOICE_MATCH_MAX_DAYS &&
+    Math.abs(transaction.amount) === invoice.amount
+  );
 }
 
 function addAutomaticMatches<I extends MatchingInvoice>(
@@ -168,16 +220,79 @@ function addAutomaticMatches<I extends MatchingInvoice>(
   }
 }
 
-function isSameDayTwdExpense(
-  transaction: MatchingTransaction,
-  invoice: MatchingInvoice,
-) {
-  const transactionDate = expenseDay(transaction);
-  const invoiceDate = dayNumber(invoice.invoiceDate);
-  return invoiceDate != null && transactionDate === invoiceDate;
+/** 交割扣款可晚於成交日的最多天數：台股 T+2 個營業日，加上週末與連假的緩衝。 */
+export const TRADE_SETTLEMENT_MAX_DAYS = 7;
+
+export interface SettlementTrade {
+  id: string;
+  /** 成交日，YYYY-MM-DD 開頭。 */
+  date: string;
+  /** 帶正負號、含費稅的淨收付金額；來源沒有提供時不配對。 */
+  amount?: number | null;
+  currency: string;
 }
 
-function expenseDay(transaction: MatchingTransaction) {
+/**
+ * 把證券成交配到銀行帳戶上的交割款：同幣別、金額（含正負號）完全相同，且入帳日在成交日
+ * 當天到其後 TRADE_SETTLEMENT_MAX_DAYS 天內。一筆交割款只配一筆成交，同條件多筆時取最接近
+ * 成交日的那筆；同日多筆成交合併成一筆交割款時金額對不上，不猜測配對。
+ * 信用卡與手動記錄不是交割帳戶，不參與。回傳銀行交易 id → 成交 id。
+ */
+export function matchTradesToSettlements(
+  transactions: MatchingTransaction[],
+  trades: SettlementTrade[],
+) {
+  const candidates = transactions
+    .filter(
+      (transaction) =>
+        transaction.accountType !== "credit" &&
+        transaction.connectorId !== MANUAL_CONNECTOR_ID,
+    )
+    .map((transaction) => ({
+      transaction,
+      // 交割以入帳日為準；授權時間可能早於成交日（例如預先圈存）。
+      day:
+        dateOnlyNumber(transaction.postedDate) ??
+        dayNumber(transaction.authorizedAt),
+    }))
+    .filter(
+      (candidate): candidate is typeof candidate & { day: number } =>
+        candidate.day != null,
+    );
+  const settlementToTrade = new Map<string, string>();
+  const datedTrades = trades
+    .map((trade) => ({ trade, day: dateOnlyNumber(trade.date) }))
+    .filter(
+      (entry): entry is typeof entry & { day: number } =>
+        entry.day != null &&
+        entry.trade.amount != null &&
+        entry.trade.amount !== 0,
+    )
+    .sort(
+      (left, right) =>
+        left.day - right.day || compareById(left.trade, right.trade),
+    );
+  for (const { trade, day } of datedTrades) {
+    const settlement = candidates
+      .filter(
+        (candidate) =>
+          !settlementToTrade.has(candidate.transaction.id) &&
+          candidate.transaction.currency === trade.currency &&
+          candidate.transaction.amount === trade.amount &&
+          candidate.day >= day &&
+          candidate.day - day <= TRADE_SETTLEMENT_MAX_DAYS,
+      )
+      .sort(
+        (left, right) =>
+          left.day - right.day ||
+          compareById(left.transaction, right.transaction),
+      )[0];
+    if (settlement) settlementToTrade.set(settlement.transaction.id, trade.id);
+  }
+  return settlementToTrade;
+}
+
+function expenseDay(transaction: ExpenseDayTransaction) {
   if (
     transaction.amount === 0 ||
     (transaction.accountType !== "credit" && transaction.amount > 0) ||

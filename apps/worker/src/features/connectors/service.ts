@@ -1,40 +1,92 @@
-import { parseConnectorConfig } from "../../sources/config-registry";
-import { connectorCatalog, type ConnectorId } from "@taiwan-fin-hub/shared";
+import {
+  connectorIdentityResets,
+  describeConnectorSession,
+  parseConnectorConfig,
+} from "../../sources/config-registry";
+import {
+  connectorCatalog,
+  type ConnectorDataSummaryResponse,
+  type ConnectorId,
+  type ConnectorUnlinkResponse,
+} from "@taiwan-fin-hub/shared";
 import { clearConnectorCursor } from "../../db";
 import { configEncryptionKey } from "../../platform/config";
 import { decryptJson, encryptJson } from "../../platform/crypto";
 import type { Env } from "../../platform/env";
-import { findConnectorSettings, saveConnectorSettings } from "./repository";
-import { ctbcPendingSessionSchema } from "../../sources/ctbc/protocol";
+import { bankDepositHistoryRebuildStatements } from "../net-worth/service";
+import {
+  connectorDataDeletionStatements,
+  connectorIdleGuardStatement,
+  connectorUnlinkStatements,
+  countConnectorData,
+  findConnectorBalanceStartDate,
+  findConnectorSettings,
+  isConnectorSyncRunning,
+  saveConnectorSettings,
+} from "./repository";
 
 export class ConnectorConfigMissingError extends Error {}
 export class InvalidConnectorConfigError extends Error {}
+export class ConnectorSyncRunningError extends Error {}
 
-function hasValidCathayTrustedDevice(value: unknown) {
-  if (typeof value !== "string") return false;
+export async function getConnectorDataSummary(
+  db: D1Database,
+  connectorId: ConnectorId,
+): Promise<ConnectorDataSummaryResponse> {
+  const counts = await countConnectorData(db, connectorId);
+  const count = (key: string) => counts[key] ?? 0;
+  return {
+    connectorId,
+    data: {
+      accounts: count("accounts"),
+      transactions: count("transactions"),
+      balanceSnapshots: count("balanceSnapshots"),
+      creditCardBills: count("creditCardBills"),
+      invoices: count("invoices"),
+      investmentPositions: count("investmentPositions"),
+      investmentTransactions: count("investmentTransactions"),
+    },
+    userEdits: {
+      categoryOverrides: count("categoryOverrides"),
+      transactionPreferences: count("transactionPreferences"),
+      invoiceLinks: count("invoiceLinks"),
+      paymentAccounts: count("paymentAccounts"),
+    },
+  };
+}
+
+/**
+ * 解除連結：刪除憑證、session 與同步狀態；`deleteData` 時一併刪除這個來源同步的資料，
+ * 並重算受影響的存款歷史。同步中不處理，檢查與刪除在同一個 batch，避免檢查後才開始的同步寫回資料。
+ */
+export async function unlinkConnector(
+  db: D1Database,
+  connectorId: ConnectorId,
+  deleteData: boolean,
+): Promise<ConnectorUnlinkResponse> {
+  const now = new Date().toISOString();
+  if (await isConnectorSyncRunning(db, connectorId, now))
+    throw new ConnectorSyncRunningError();
+  const depositHistoryFrom = deleteData
+    ? await findConnectorBalanceStartDate(db, connectorId)
+    : null;
   try {
-    const cookies = JSON.parse(value) as unknown;
-    return (
-      Array.isArray(cookies) &&
-      cookies.some((cookie) => {
-        if (!cookie || typeof cookie !== "object") return false;
-        const candidate = cookie as Record<string, unknown>;
-        const domain = String(candidate.domain ?? "")
-          .replace(/^\./, "")
-          .toLowerCase();
-        return (
-          candidate.name === "CUB.eBank.DeviceId" &&
-          typeof candidate.value === "string" &&
-          candidate.value.length > 0 &&
-          typeof candidate.expires === "number" &&
-          candidate.expires > Date.now() / 1000 &&
-          (domain === "cathaybk.com.tw" || domain.endsWith(".cathaybk.com.tw"))
-        );
-      })
-    );
-  } catch {
-    return false;
+    await db.batch([
+      connectorIdleGuardStatement(db, connectorId, now),
+      ...(deleteData
+        ? connectorDataDeletionStatements(db, connectorId, now)
+        : []),
+      ...(depositHistoryFrom
+        ? bankDepositHistoryRebuildStatements(db, depositHistoryFrom, now)
+        : []),
+      ...connectorUnlinkStatements(db, connectorId, now),
+    ]);
+  } catch (error) {
+    if (await isConnectorSyncRunning(db, connectorId, new Date().toISOString()))
+      throw new ConnectorSyncRunningError();
+    throw error;
   }
+  return { connectorId, configured: false, dataDeleted: deleteData };
 }
 
 export async function getConnectorSettingsView(
@@ -42,67 +94,24 @@ export async function getConnectorSettingsView(
   connectorId: ConnectorId,
 ) {
   const settings = await findConnectorSettings(env.DB, connectorId);
-  let sessionAvailable = false;
   let credentialsComplete = false;
-  let verificationPending = false;
-  let verificationChannel: "app" | "email" | "sms" | null = null;
-  let verificationExpiresAt: string | null = null;
+  let sessionState = describeConnectorSession(connectorId, {}, false);
   if (settings) {
     const stored = await decryptJson<Record<string, unknown>>(
       settings.encrypted_config,
       configEncryptionKey(env),
     );
-    credentialsComplete = connectorCatalog[connectorId].credentialFields.every(
-      ({ key }) => typeof stored[key] === "string" && stored[key].length > 0,
+    credentialsComplete = connectorCatalog[connectorId].credentialFields
+      // select 欄位有預設值（第一個選項），未設定不算憑證不完整。
+      .filter(({ type }) => type !== "select")
+      .every(
+        ({ key }) => typeof stored[key] === "string" && stored[key].length > 0,
+      );
+    sessionState = describeConnectorSession(
+      connectorId,
+      stored,
+      credentialsComplete,
     );
-    if (connectorId === "tdcc") {
-      const session = stored.session;
-      sessionAvailable =
-        credentialsComplete &&
-        Boolean(
-          session &&
-          typeof session === "object" &&
-          typeof (session as Record<string, unknown>).tokenId === "string",
-        );
-    } else if (
-      connectorId === "esun" ||
-      connectorId === "sinopac" ||
-      connectorId === "taishin" ||
-      connectorId === "firstbank" ||
-      connectorId === "hncb"
-    ) {
-      sessionAvailable =
-        typeof stored.sessionCookies === "string" &&
-        stored.sessionCookies.length > 0 &&
-        (connectorId !== "sinopac" ||
-          stored.protocol === "sinopac-mobile-app-json-v1");
-    } else if (connectorId === "ctbc") {
-      const pending = ctbcPendingSessionSchema.safeParse(stored.pendingSession);
-      if (pending.success) {
-        verificationExpiresAt = pending.data.expiresAt;
-        verificationPending =
-          credentialsComplete &&
-          Date.parse(pending.data.expiresAt) > Date.now();
-        verificationChannel = verificationPending ? pending.data.method : null;
-      }
-    } else if (connectorId === "cathaybk") {
-      sessionAvailable = hasValidCathayTrustedDevice(stored.sessionCookies);
-      verificationExpiresAt =
-        typeof stored.browserSessionExpiresAt === "string"
-          ? stored.browserSessionExpiresAt
-          : null;
-      verificationPending =
-        credentialsComplete &&
-        typeof stored.browserSessionId === "string" &&
-        stored.browserSessionId.length > 0 &&
-        verificationExpiresAt !== null &&
-        new Date(verificationExpiresAt) > new Date();
-      verificationChannel =
-        verificationPending &&
-        (stored.otpChannel === "email" || stored.otpChannel === "sms")
-          ? stored.otpChannel
-          : null;
-    }
   }
   return {
     connectorId,
@@ -115,10 +124,7 @@ export async function getConnectorSettingsView(
         )
       : null,
     credentialsComplete,
-    sessionAvailable,
-    verificationPending,
-    verificationChannel,
-    verificationExpiresAt,
+    ...sessionState,
   };
 }
 
@@ -136,7 +142,8 @@ export async function updateConnectorSettings(
   const now = new Date().toISOString();
   const encryptionKey = configEncryptionKey(env);
   const existing = await findConnectorSettings(env.DB, connectorId);
-  if (!hasSensitive && !existing) throw new ConnectorConfigMissingError();
+  if (!hasSensitive && !existing && credentialKeys.length > 0)
+    throw new ConnectorConfigMissingError();
 
   let encryptedConfig: Record<string, unknown>;
   let mergedPublic: Record<string, unknown>;
@@ -166,12 +173,12 @@ export async function updateConnectorSettings(
       for (const key of definition.resetOnCredentialChangeFields) {
         delete mergedConfig[key];
       }
+      const identityReset = connectorIdentityResets[connectorId];
       if (
-        connectorId === "ctbc" &&
-        fieldsChanged(["userId", "account"], storedConfig, rawConfig)
+        identityReset &&
+        fieldsChanged(identityReset.fields, storedConfig, rawConfig)
       ) {
-        delete mergedConfig.deviceCode;
-        delete mergedConfig.deviceSeed;
+        for (const key of identityReset.reset) delete mergedConfig[key];
       }
     }
 

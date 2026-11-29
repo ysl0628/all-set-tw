@@ -1,66 +1,6 @@
-import type { ConnectorId } from "@taiwan-fin-hub/shared";
-
-const ESUN_BANK_CODE = "808";
-const CATHAYBK_BANK_CODE = "013";
-const CTBC_BANK_CODE = "822";
-const SKBANK_BANK_CODE = "103";
-const OBANK_BANK_CODE = "048";
-const HNCB_BANK_CODE = "008";
-const KGIBANK_BANK_CODE = "809";
-const RAKUTEN_BANK_CODE = "826";
-const FIRSTBANK_BANK_CODE = "007";
-const MEGABANK_BANK_CODE = "017";
-const TAISHIN_BANK_CODE = "812";
-const DBS_BANK_CODE = "810";
-const CONNECTOR_BANK_CODES: ReadonlyMap<string, string> = new Map([
-  ["esun", ESUN_BANK_CODE],
-  ["cathaybk", CATHAYBK_BANK_CODE],
-  ["taishin", TAISHIN_BANK_CODE],
-  ["ctbc", CTBC_BANK_CODE],
-  ["skbank", SKBANK_BANK_CODE],
-  ["obank", OBANK_BANK_CODE],
-  ["firstbank", FIRSTBANK_BANK_CODE],
-  ["hncb", HNCB_BANK_CODE],
-  ["kgibank", KGIBANK_BANK_CODE],
-  ["megabank", MEGABANK_BANK_CODE],
-  ["rakuten", RAKUTEN_BANK_CODE],
-  ["dbs", DBS_BANK_CODE],
-]);
-const TAIWAN_BANK_NAMES: Record<string, string> = {
-  "004": "台灣銀行",
-  "005": "土地銀行",
-  "006": "合作金庫銀行",
-  "007": "第一銀行",
-  "008": "華南銀行",
-  "009": "彰化銀行",
-  "011": "上海商銀",
-  "012": "台北富邦銀行",
-  "013": "國泰世華銀行",
-  "016": "高雄銀行",
-  "017": "兆豐銀行",
-  "048": "王道銀行",
-  "050": "台灣企銀",
-  "052": "渣打銀行",
-  "053": "台中銀行",
-  "054": "京城銀行",
-  "081": "匯豐銀行",
-  "103": "新光銀行",
-  "108": "陽信銀行",
-  "700": "中華郵政",
-  "803": "聯邦銀行",
-  "805": "遠東銀行",
-  "806": "元大銀行",
-  "807": "永豐銀行",
-  "808": "玉山銀行",
-  "809": "凱基銀行",
-  "810": "星展銀行",
-  "812": "台新銀行",
-  "816": "安泰銀行",
-  "822": "中國信託銀行",
-  "823": "將來銀行",
-  "824": "連線銀行",
-  "826": "樂天銀行",
-};
+import { connectorBankCode, type ConnectorId } from "@taiwan-fin-hub/shared";
+import { parseDepositSourceId } from "../../sources/deposit-source-registry";
+import { TAIWAN_BANK_NAMES } from "../../sources/taiwan-banks";
 
 type BankDisplayRow = {
   sourceId?: string;
@@ -77,64 +17,10 @@ export function deriveBankMatchKey(
   connectorId: ConnectorId,
   sourceId: string,
 ): { bankCode: string | null; last4: string | null } {
-  if (connectorId === "esun" && sourceId.startsWith("bank:esun:")) {
-    const last4 = sourceId.split(":")[2]?.replace(/\D/g, "").slice(-4) ?? "";
-    return { bankCode: ESUN_BANK_CODE, last4: last4 || null };
-  }
-  if (connectorId === "cathaybk" && sourceId.startsWith("bank:cathaybk:")) {
-    const last4 = sourceId.split(":")[2]?.replace(/\D/g, "").slice(-4) ?? "";
-    return { bankCode: CATHAYBK_BANK_CODE, last4: last4 || null };
-  }
-  if (connectorId === "sinopac" && sourceId.startsWith("bank:sinopac:")) {
-    const last4 = sourceId.split(":")[2]?.replace(/\D/g, "").slice(-4) ?? "";
-    return { bankCode: "807", last4: last4 || null };
-  }
-  if (connectorId === "taishin" && sourceId.startsWith("bank:taishin:")) {
-    const last4 = sourceId.split(":")[2]?.replace(/\D/g, "").slice(-4) ?? "";
-    return { bankCode: TAISHIN_BANK_CODE, last4: last4 || null };
-  }
-  if (connectorId === "ctbc" && sourceId.startsWith("bank:ctbc:")) {
-    const last4 = sourceId.split(":")[2]?.replace(/\D/g, "").slice(-4) ?? "";
-    return { bankCode: CTBC_BANK_CODE, last4: last4 || null };
-  }
-  if (connectorId === "skbank" && sourceId.startsWith("bank:skbank:")) {
-    const last4 = sourceId.split(":")[2]?.replace(/\D/g, "").slice(-4) ?? "";
-    return { bankCode: SKBANK_BANK_CODE, last4: last4 || null };
-  }
-  if (connectorId === "obank" && sourceId.startsWith("bank:obank:")) {
-    const last4 = sourceId.split(":")[3]?.replace(/\D/g, "").slice(-4) ?? "";
-    return { bankCode: OBANK_BANK_CODE, last4: last4 || null };
-  }
-  if (connectorId === "firstbank" && sourceId.startsWith("bank:firstbank:")) {
-    const last4 = sourceId.split(":")[2]?.replace(/\D/g, "").slice(-4) ?? "";
-    return { bankCode: FIRSTBANK_BANK_CODE, last4: last4 || null };
-  }
-  if (connectorId === "hncb" && sourceId.startsWith("bank:hncb:")) {
-    const last4 = sourceId.split(":")[2]?.replace(/\D/g, "").slice(-4) ?? "";
-    return { bankCode: HNCB_BANK_CODE, last4: last4 || null };
-  }
-  if (connectorId === "kgibank" && sourceId.startsWith("bank:kgibank:")) {
-    const last4 = sourceId.split(":")[2]?.replace(/\D/g, "").slice(-4) ?? "";
-    return { bankCode: KGIBANK_BANK_CODE, last4: last4 || null };
-  }
-  if (connectorId === "megabank" && sourceId.startsWith("bank:megabank:")) {
-    const last4 = sourceId.split(":")[2]?.replace(/\D/g, "").slice(-4) ?? "";
-    return { bankCode: MEGABANK_BANK_CODE, last4: last4 || null };
-  }
-  if (connectorId === "rakuten" && sourceId.startsWith("bank:rakuten:")) {
-    const last4 = sourceId.split(":")[2]?.replace(/\D/g, "").slice(-4) ?? "";
-    return { bankCode: RAKUTEN_BANK_CODE, last4: last4 || null };
-  }
-  if (connectorId === "richart" && /^bank:richart:\d{4}:/.test(sourceId)) {
-    // Richart 為台新銀行數位帳戶；罐子與定存彙總帳戶沒有可配對的帳號末四碼。
-    return {
-      bankCode: TAISHIN_BANK_CODE,
-      last4: sourceId.split(":")[2] ?? null,
-    };
-  }
-  if (connectorId === "dbs" && /^bank:dbs:d{4}:/.test(sourceId)) {
-    // 帳戶名稱已含末四碼；sourceId 只保留末四碼與雜湊。
-    return { bankCode: DBS_BANK_CODE, last4: sourceId.split(":")[2] ?? null };
+  const deposit = parseDepositSourceId(sourceId);
+  if (deposit?.connectorId === connectorId) {
+    const last4 = deposit.account.replace(/\D/g, "").slice(-4);
+    return { bankCode: deposit.bankCode, last4: last4 || null };
   }
   const match = sourceId.match(/^settlement:([^:]+):([^:]+)/);
   const last4 = match?.[2]?.replace(/\D/g, "").slice(-4) ?? "";
@@ -183,10 +69,20 @@ export function withSharedCardBalanceAccounts<
   );
 }
 
-export function normalizeBankTransactionDisplay<T extends BankDisplayRow>(
-  row: T,
-): T {
-  return row.accountType === "credit" ? row : normalizeDepositDisplay(row);
+export function normalizeBankTransactionDisplay<
+  T extends BankDisplayRow & {
+    cardLast4?: string | null;
+    cardName?: string | null;
+  },
+>(row: T) {
+  // Card identity is folded into the account label, keeping the API contract.
+  const { cardLast4, cardName, ...display } = row;
+  if (row.accountType !== "credit") return normalizeDepositDisplay(display);
+  if (!cardLast4) return display;
+  return {
+    ...display,
+    accountName: `${cardName ?? display.accountName ?? "信用卡"} · ${cardLast4}`,
+  };
 }
 
 function normalizeDepositDisplay<T extends BankDisplayRow>(row: T): T {
@@ -195,8 +91,15 @@ function normalizeDepositDisplay<T extends BankDisplayRow>(row: T): T {
   const bankCode =
     row.bankCode ??
     settlement.bankCode ??
-    CONNECTOR_BANK_CODES.get(row.connectorId ?? "");
+    connectorBankCode(row.connectorId ?? "");
   const accountSuffix = accountSuffixFromSourceId(sourceId);
+  // 連接器組好的「名稱 末四碼 xxxx」（見 sources/deposit-account-name.ts）直接保留。
+  if (hasMatchingAccountSuffix(row.accountName, sourceId))
+    return {
+      ...row,
+      institutionName:
+        (bankCode && TAIWAN_BANK_NAMES[bankCode]) || row.institutionName,
+    };
   return {
     ...row,
     institutionName:
@@ -210,38 +113,27 @@ function normalizeDepositDisplay<T extends BankDisplayRow>(row: T): T {
   };
 }
 
+/** 名稱以「 末四碼 xxxx」或「 末五碼 xxxxx」結尾，且末碼與 sourceId 的帳號一致。 */
+function hasMatchingAccountSuffix(
+  name: string | null | undefined,
+  sourceId: string,
+) {
+  const digits =
+    parseBankAccountSource(sourceId).account?.replace(/\D/g, "") ?? "";
+  const suffix = name?.match(/ 末[四五]碼 (\d{4,5})$/)?.[1];
+  return Boolean(digits && suffix && digits.endsWith(suffix));
+}
+
 function parseBankAccountSource(sourceId: string): {
   bankCode?: string;
   account?: string;
 } {
   const settlement = sourceId.match(/^settlement:([^:]+):([^:]+)/);
   if (settlement) return { bankCode: settlement[1], account: settlement[2] };
-  const esun = sourceId.match(/^bank:esun:([^:]+)/);
-  if (esun) return { bankCode: ESUN_BANK_CODE, account: esun[1] };
-  const cathaybk = sourceId.match(/^bank:cathaybk:([^:]+)/);
-  if (cathaybk) return { bankCode: CATHAYBK_BANK_CODE, account: cathaybk[1] };
-  const sinopac = sourceId.match(/^bank:sinopac:([^:]+)/);
-  if (sinopac) return { bankCode: "807", account: sinopac[1] };
-  const taishin = sourceId.match(/^bank:taishin:([^:]+)/);
-  if (taishin) return { bankCode: TAISHIN_BANK_CODE, account: taishin[1] };
-  const ctbc = sourceId.match(/^bank:ctbc:([^:]+)/);
-  if (ctbc) return { bankCode: CTBC_BANK_CODE, account: ctbc[1] };
-  const skbank = sourceId.match(/^bank:skbank:([^:]+)/);
-  if (skbank) return { bankCode: SKBANK_BANK_CODE, account: skbank[1] };
-  const obank = sourceId.match(/^bank:obank:[^:]+:([^:]+)/);
-  if (obank) return { bankCode: OBANK_BANK_CODE, account: obank[1] };
-  const firstbank = sourceId.match(/^bank:firstbank:([^:]+):/);
-  if (firstbank)
-    return { bankCode: FIRSTBANK_BANK_CODE, account: firstbank[1] };
-  const hncb = sourceId.match(/^bank:hncb:([^:]+)/);
-  if (hncb) return { bankCode: HNCB_BANK_CODE, account: hncb[1] };
-  const kgibank = sourceId.match(/^bank:kgibank:([^:]+)/);
-  if (kgibank) return { bankCode: KGIBANK_BANK_CODE, account: kgibank[1] };
-  const megabank = sourceId.match(/^bank:megabank:([^:]+)/);
-  if (megabank) return { bankCode: MEGABANK_BANK_CODE, account: megabank[1] };
-  const rakuten = sourceId.match(/^bank:rakuten:([^:]+)/);
-  if (rakuten) return { bankCode: RAKUTEN_BANK_CODE, account: rakuten[1] };
-  return {};
+  const deposit = parseDepositSourceId(sourceId);
+  return deposit
+    ? { bankCode: deposit.bankCode, account: deposit.account }
+    : {};
 }
 
 function accountSuffixFromSourceId(sourceId: string) {

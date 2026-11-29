@@ -10,21 +10,34 @@ import {
   connectorStateStatement,
   updateConnectorEncryptedConfigIfCurrent,
   linkCanonicalBankAccountsStatement,
-  deactivateMissingCathayLoanAccountsStatement,
 } from "../../../src/features/sync/connector-repository";
+import { deactivateMissingCathayLoanAccountsStatement } from "../../../src/sources/cathaybk/repository";
+import { reconcileHncbSingleCardSummaryAccountStatements } from "../../../src/sources/hncb/repository";
 import {
   bankAccountRecord,
   bankBalanceSnapshotRecord,
   bankTransactionRecord,
+  creditCardBillRecord,
 } from "../../../src/features/sync/record-mapper";
 import { prepareTaishinAuthorizationWrite } from "../../../src/sources/taishin/authorizations";
 import { prepareEsunAuthorizationWrite } from "../../../src/sources/esun/authorizations";
 import { prepareSinopacAuthorizationWrite } from "../../../src/sources/sinopac/authorizations";
 import { prepareCtbcAuthorizationWrite } from "../../../src/sources/ctbc/authorizations";
+import { parseNextbankMainAccount } from "../../../src/sources/nextbank/protocol";
+import { prepareNextbankTransactionWrite } from "../../../src/sources/nextbank/transactions";
 import { prepareCardAuthorizationWrite } from "../../../src/features/sync/card-authorization-write";
 import { parseFirstbankData } from "../../../src/sources/firstbank/protocol";
+import {
+  parseChbData,
+  type ChbPayloads,
+} from "../../../src/sources/chb/protocol";
+import { deactivateMissingChbLoanAccountsStatement } from "../../../src/sources/chb/repository";
 import { parseHncbData } from "../../../src/sources/hncb/protocol";
 import { parseMegabankData } from "../../../src/sources/megabank/protocol";
+import {
+  parseCathayCurrentBills,
+  parseCathayHistoryBills,
+} from "../../../src/sources/cathaybk/connector";
 import {
   parseTaishinCreditCardData,
   type TaishinCreditCardData,
@@ -38,7 +51,18 @@ import {
   listBankAccounts,
   listBankTransactions,
 } from "../../../src/features/bank/repository";
-import { getBankPage } from "../../../src/features/bank/service";
+import {
+  clearPaymentAccount,
+  getBankAccounts,
+  getBankPage,
+  setPaymentAccount,
+} from "../../../src/features/bank/service";
+import {
+  BankAccountNotFoundError,
+  InvalidPaymentAccountError,
+} from "../../../src/features/bank/payment-accounts";
+import type { AutopayAccountHint } from "../../../src/sources/financial-types";
+import { depositAccountName } from "../../../src/sources/deposit-account-name";
 import { rebuildBankDepositHistory } from "../../../src/features/net-worth/service";
 import {
   bankNow,
@@ -125,6 +149,7 @@ describe("同步資料完整性（隔離 D1）", () => {
         "credit_card_bills",
         "bank_transactions",
         "bank_accounts",
+        "bank_account_payment_accounts",
         "sync_write_staging",
         "connector_settings",
       ].map((table) => db.prepare(`DELETE FROM ${table}`)),
@@ -229,6 +254,340 @@ describe("同步資料完整性（隔離 D1）", () => {
         loanInstallmentsTotal: 180,
       }),
     ]);
+  });
+
+  it("扣款帳戶：銀行未取得時保留、明確結果才覆寫，手動設定優先且只採唯一對應", async () => {
+    const deposit = (sourceId: string) =>
+      bankAccountRecord(
+        "fubon",
+        {
+          sourceId,
+          institutionName: "台北富邦銀行",
+          accountName: "活儲存款 末四碼 4321",
+          accountType: "savings",
+          currency: "TWD",
+        },
+        now,
+      );
+    const card = (autopayAccount?: AutopayAccountHint | null) =>
+      bankAccountRecord(
+        "fubon",
+        {
+          sourceId: "credit:fubon:TWD",
+          institutionName: "台北富邦銀行",
+          accountName: "台北富邦信用卡",
+          accountType: "credit",
+          currency: "TWD",
+          autopayAccount,
+        },
+        now,
+      );
+    const cardId = card().recordKey;
+    const depositId = deposit("bank:fubon:4321:aaaa:TWD").recordKey;
+    const payment = async () => {
+      const row = (await getBankAccounts(db)).find(
+        (item) => item.id === cardId,
+      );
+      return {
+        id: row?.paymentAccountId,
+        source: row?.paymentAccountSource,
+        bank: row?.bankAutopay?.status,
+      };
+    };
+
+    await persistStagedSyncWrite(db, {
+      records: [
+        deposit("bank:fubon:4321:aaaa:TWD"),
+        card({ bankCode: "012", last4: "4321" }),
+      ],
+    });
+    expect(await payment()).toEqual({
+      id: depositId,
+      source: "bank",
+      bank: "enabled",
+    });
+
+    // 繳款頁未取得（undefined）時保留上次的扣款帳戶。
+    await persistStagedSyncWrite(db, { records: [card(undefined)] });
+    expect(await payment()).toEqual({
+      id: depositId,
+      source: "bank",
+      bank: "enabled",
+    });
+
+    // 手動「不指定」優先於銀行資料；移除手動設定後恢復銀行資料。
+    await setPaymentAccount(db, cardId, null);
+    expect(await payment()).toEqual({
+      id: null,
+      source: "manual",
+      bank: "enabled",
+    });
+    await clearPaymentAccount(db, cardId);
+    expect((await payment()).source).toBe("bank");
+
+    // 扣款帳戶只能是同幣別存款；對象只能是信用卡或貸款。
+    await expect(setPaymentAccount(db, cardId, cardId)).rejects.toBeInstanceOf(
+      InvalidPaymentAccountError,
+    );
+    await expect(setPaymentAccount(db, depositId, null)).rejects.toBeInstanceOf(
+      BankAccountNotFoundError,
+    );
+
+    // 同銀行代碼與末四碼對到兩個帳戶時不自動帶入。
+    await persistStagedSyncWrite(db, {
+      records: [deposit("bank:fubon:4321:bbbb:TWD")],
+    });
+    expect(await payment()).toEqual({
+      id: null,
+      source: null,
+      bank: "enabled",
+    });
+
+    // 銀行明確顯示未設定自動扣繳時覆寫舊資料。
+    await persistStagedSyncWrite(db, { records: [card(null)] });
+    expect(await payment()).toEqual({ id: null, source: null, bank: "none" });
+  });
+
+  it("銀行未提供扣款帳戶時，以同銀行唯一的同幣別存款推測；不唯一或銀行明確未設定時不推測", async () => {
+    const deposit = (sourceId: string, currency = "TWD") =>
+      bankAccountRecord(
+        "sinopac",
+        {
+          sourceId,
+          institutionName: "永豐銀行",
+          accountType: "savings",
+          currency,
+        },
+        now,
+      );
+    const card = (autopayAccount?: AutopayAccountHint | null) =>
+      bankAccountRecord(
+        "sinopac",
+        {
+          sourceId: "credit:sinopac:TWD",
+          institutionName: "永豐銀行",
+          accountName: "永豐信用卡",
+          accountType: "credit",
+          currency: "TWD",
+          autopayAccount,
+        },
+        now,
+      );
+    const cardId = card().recordKey;
+    const twd = deposit("bank:sinopac:2368:TWD");
+    const payment = async () => {
+      const row = (await getBankAccounts(db)).find(
+        (item) => item.id === cardId,
+      );
+      return [row?.paymentAccountId, row?.paymentAccountSource];
+    };
+
+    // 外幣帳戶不列入：同幣別唯一即推測。
+    const usd = deposit("bank:sinopac:2366:USD", "USD");
+    await persistStagedSyncWrite(db, {
+      records: [twd, usd, card()],
+    });
+    expect(await payment()).toEqual([twd.recordKey, "inferred"]);
+
+    // 外幣卡推測仍只用同幣別帳戶，但可手動指定台幣帳戶扣款；外幣帳戶不能扣台幣款項。
+    const usdCard = bankAccountRecord(
+      "sinopac",
+      {
+        sourceId: "credit:sinopac:USD",
+        institutionName: "永豐銀行",
+        accountName: "永豐信用卡（USD）",
+        accountType: "credit",
+        currency: "USD",
+      },
+      now,
+    );
+    const usdPayment = async () => {
+      const row = (await getBankAccounts(db)).find(
+        (item) => item.id === usdCard.recordKey,
+      );
+      return [row?.paymentAccountId, row?.paymentAccountSource];
+    };
+    await persistStagedSyncWrite(db, { records: [usdCard] });
+    expect(await usdPayment()).toEqual([usd.recordKey, "inferred"]);
+    await setPaymentAccount(db, usdCard.recordKey, twd.recordKey);
+    expect(await usdPayment()).toEqual([twd.recordKey, "manual"]);
+    await expect(
+      setPaymentAccount(db, cardId, usd.recordKey),
+    ).rejects.toBeInstanceOf(InvalidPaymentAccountError);
+
+    // 同銀行有兩個台幣帳戶時無法判斷。
+    await persistStagedSyncWrite(db, {
+      records: [deposit("bank:sinopac:9999:TWD")],
+    });
+    expect(await payment()).toEqual([null, null]);
+
+    // 銀行明確顯示未設定自動扣繳時不推測。
+    await db
+      .prepare("DELETE FROM bank_accounts WHERE source_id = ?")
+      .bind("bank:sinopac:9999:TWD")
+      .run();
+    await persistStagedSyncWrite(db, { records: [card(null)] });
+    expect(await payment()).toEqual([null, null]);
+  });
+
+  it("存款名稱：保留連接器組好的「名稱 末四碼」，泛稱改顯示末碼", async () => {
+    // 合成帳號；國泰 sourceId 含完整帳號，顯示層的末碼為末五碼。
+    const deposit = (
+      connectorId: "cathaybk" | "megabank",
+      sourceId: string,
+      accountName: string,
+    ) =>
+      bankAccountRecord(
+        connectorId,
+        { sourceId, accountName, accountType: "savings", currency: "TWD" },
+        now,
+      );
+    await persistStagedSyncWrite(db, {
+      records: [
+        deposit(
+          "cathaybk",
+          "bank:cathaybk:100000012345",
+          depositAccountName("子帳戶", "100000012345", "國泰臺幣帳戶"),
+        ),
+        deposit("cathaybk", "bank:cathaybk:100000067890", "國泰臺幣帳戶"),
+        deposit(
+          "megabank",
+          "bank:megabank:4321:aaaa:TWD",
+          "兆豐存款末四碼 4321",
+        ),
+      ],
+    });
+    const names = Object.fromEntries(
+      (await getBankAccounts(db)).map((row) => [row.sourceId, row.accountName]),
+    );
+    expect(names).toEqual({
+      "bank:cathaybk:100000012345": "子帳戶 末四碼 2345",
+      "bank:cathaybk:100000067890": "末五碼 67890",
+      "bank:megabank:4321:aaaa:TWD": "末四碼 4321",
+    });
+  });
+
+  it("卡片欄位在重新同步時補上，bank API 只將卡片併入帳戶名稱", async () => {
+    const accountId = "credit:ctbc:TWD";
+    const account = bankAccountRecord(
+      "ctbc",
+      {
+        sourceId: accountId,
+        institutionName: "中國信託商業銀行",
+        accountName: "中國信託信用卡",
+        accountType: "credit",
+        currency: "TWD",
+      },
+      now,
+    );
+    const transaction = (
+      sourceId: string,
+      card: { cardLast4?: string; cardName?: string; postedDate?: string } = {},
+    ) =>
+      bankTransactionRecord(
+        "ctbc",
+        {
+          accountId,
+          sourceId,
+          postedDate: "2026-09-03",
+          amount: -100,
+          currency: "TWD",
+          description: sourceId,
+          status: "posted",
+          ...card,
+        },
+        now,
+      );
+
+    await persistStagedSyncWrite(db, {
+      records: [account, transaction("named"), transaction("suffix-only")],
+    });
+    await persistStagedSyncWrite(db, {
+      records: [
+        account,
+        transaction("named", { cardLast4: "1111", cardName: "合成甲卡" }),
+        transaction("suffix-only", { cardLast4: "3333" }),
+      ],
+    });
+
+    const page = await getBankPage(db, 20);
+    expect(
+      page.transactions.map(({ description, accountName }) => ({
+        description,
+        accountName,
+      })),
+    ).toEqual(
+      expect.arrayContaining([
+        { description: "named", accountName: "合成甲卡 · 1111" },
+        { description: "suffix-only", accountName: "中國信託信用卡 · 3333" },
+      ]),
+    );
+    for (const row of page.transactions) {
+      expect(row).not.toHaveProperty("cardLast4");
+      expect(row).not.toHaveProperty("cardName");
+    }
+  });
+
+  it("bank API 帶月份區間分頁時只回該月交易，且各頁不重複、不遺漏", async () => {
+    const accountId = "credit:ctbc:TWD";
+    const account = bankAccountRecord(
+      "ctbc",
+      {
+        sourceId: accountId,
+        institutionName: "中國信託商業銀行",
+        accountName: "中國信託信用卡",
+        accountType: "credit",
+        currency: "TWD",
+      },
+      now,
+    );
+    const transaction = (sourceId: string, postedDate: string) =>
+      bankTransactionRecord(
+        "ctbc",
+        {
+          accountId,
+          sourceId,
+          postedDate,
+          amount: -100,
+          currency: "TWD",
+          description: sourceId,
+          status: "posted",
+        },
+        now,
+      );
+    await persistStagedSyncWrite(db, {
+      records: [
+        account,
+        transaction("oct-1", "2026-10-01"),
+        transaction("sep-30", "2026-09-30"),
+        transaction("sep-15", "2026-09-15"),
+        transaction("sep-01", "2026-09-01"),
+        transaction("aug-31", "2026-08-31"),
+      ],
+    });
+    const range = { from: "2026-09-01", to: "2026-10-01" };
+
+    const first = await getBankPage(db, 2, undefined, range);
+    expect(first.transactions.map((row) => row.description)).toEqual([
+      "sep-30",
+      "sep-15",
+    ]);
+    expect(first.hasMore).toBe(true);
+
+    const second = await getBankPage(
+      db,
+      2,
+      {
+        effectiveDate: first.last!.effectiveDate,
+        updatedAt: first.last!.updatedAt,
+        id: first.last!.id,
+      },
+      range,
+    );
+    expect(second.transactions.map((row) => row.description)).toEqual([
+      "sep-01",
+    ]);
+    expect(second.hasMore).toBe(false);
   });
 
   it("貸款資料缺值時保留既有非空類別、利率、開戶日與繳款欄位", async () => {
@@ -493,7 +852,7 @@ describe("同步資料完整性（隔離 D1）", () => {
       await db.batch([
         db
           .prepare(
-            "INSERT INTO bank_transaction_preferences VALUES (?, 1, 'created', 'updated')",
+            "INSERT INTO bank_transaction_preferences (transaction_id, excluded_from_calculation, created_at, updated_at) VALUES (?, 1, 'created', 'updated')",
           )
           .bind(pendingId),
         db
@@ -687,7 +1046,7 @@ describe("同步資料完整性（隔離 D1）", () => {
       await db.batch([
         db
           .prepare(
-            "INSERT INTO bank_transaction_preferences VALUES (?, 1, 't', 't')",
+            "INSERT INTO bank_transaction_preferences (transaction_id, excluded_from_calculation, created_at, updated_at) VALUES (?, 1, 't', 't')",
           )
           .bind(authorizations[0].recordKey),
         db
@@ -776,34 +1135,32 @@ describe("同步資料完整性（隔離 D1）", () => {
         };
         if (connectorId === "firstbank")
           return parseFirstbankData(
-            {
-              ...(status === "pending"
-                ? {
-                    cardUnbilled: {
-                      HEAD: { MSGID: "CMSQRY0008", RETURNCODE: "0000" },
-                      CONTENT: { Records: [tx, tx] },
+            status === "pending"
+              ? {
+                  cardUnbilled: {
+                    HEAD: { MSGID: "CMSQRY0008", RETURNCODE: "0000" },
+                    CONTENT: { Records: [tx, tx] },
+                  },
+                }
+              : {
+                  cardBill: {
+                    HEAD: { MSGID: "CMSQRY0014", RETURNCODE: "0000" },
+                    CONTENT: {
+                      BillRecords: [
+                        {
+                          CardNo: "99991234",
+                          BillingPeriod: "2026-10",
+                          BillDate: "2026/10/07",
+                          TotalAmount: "504",
+                          Records: [
+                            { ...tx, AcctDate: "2026/10/06" },
+                            { ...tx, AcctDate: "2026/10/06" },
+                          ],
+                        },
+                      ],
                     },
-                  }
-                : {
-                    cardBill: {
-                      HEAD: { MSGID: "CMSQRY0014", RETURNCODE: "0000" },
-                      CONTENT: {
-                        BillRecords: [
-                          {
-                            CardNo: "99991234",
-                            BillingPeriod: "2026-10",
-                            BillDate: "2026/10/07",
-                            TotalAmount: "504",
-                            Records: [
-                              { ...tx, AcctDate: "2026/10/06" },
-                              { ...tx, AcctDate: "2026/10/06" },
-                            ],
-                          },
-                        ],
-                      },
-                    },
-                  }),
-            },
+                  },
+                },
             date,
           );
         if (connectorId === "hncb") {
@@ -891,6 +1248,109 @@ describe("同步資料完整性（隔離 D1）", () => {
     },
   );
 
+  it("摘要卡帳戶併回實體卡後，來源再次退回摘要卡仍更新同一筆快照、帳單與交易", async () => {
+    const write = (
+      cardLast4: "main" | "1234",
+      balance: number,
+      asOfAt: string,
+    ) => {
+      const accountId = `credit:hncb:${cardLast4}`;
+      const activity =
+        cardLast4 === "main"
+          ? [
+              creditCardBillRecord(
+                "hncb",
+                {
+                  accountId,
+                  sourceId: "hncb:card:bill:2026-10",
+                  billingPeriod: "2026-10",
+                  statementAmount: -balance,
+                  currency: "TWD",
+                },
+                now,
+              ),
+              bankTransactionRecord(
+                "hncb",
+                {
+                  accountId,
+                  sourceId: "hncb:card:tx:v2:main:2026-10-05:252:1",
+                  authorizedAt: "2026-10-05",
+                  postedDate: "2026-10-06",
+                  description: "合成商店",
+                  amount: -252,
+                  currency: "TWD",
+                  status: "posted",
+                },
+                now,
+              ),
+            ]
+          : [];
+      return persistStagedSyncWrite(db, {
+        records: [
+          bankAccountRecord(
+            "hncb",
+            { sourceId: accountId, accountType: "credit", currency: "TWD" },
+            now,
+          ),
+          bankBalanceSnapshotRecord(
+            "hncb",
+            {
+              accountId,
+              sourceId: `snapshot:hncb:credit:${cardLast4}`,
+              balance,
+              currency: "TWD",
+              asOfAt,
+            },
+            now,
+          ),
+          ...activity,
+        ],
+        afterPromoteStatements:
+          reconcileHncbSingleCardSummaryAccountStatements(db),
+      });
+    };
+    const rows = async (table: string, columns: string) =>
+      (
+        await db
+          .prepare(
+            `SELECT ${columns} FROM ${table} WHERE connector_id = 'hncb' ORDER BY id`,
+          )
+          .all()
+      ).results;
+    const card = "hncb:credit:hncb:1234";
+
+    await write("main", -100, "2026-10-01T00:00:00Z");
+    await write("1234", -200, "2026-10-02T00:00:00Z");
+    expect(await write("main", -300, "2026-10-03T00:00:00Z")).toMatchObject({
+      bankTransactions: 0,
+    });
+
+    expect(await rows("bank_accounts", "id")).toEqual([{ id: card }]);
+    expect(
+      await rows("bank_balance_snapshots", "account_id, source_id, balance"),
+    ).toEqual([
+      {
+        account_id: card,
+        source_id: "snapshot:hncb:credit:1234",
+        balance: -200,
+      },
+      {
+        account_id: card,
+        source_id: "snapshot:hncb:credit:main",
+        balance: -300,
+      },
+    ]);
+    expect(
+      await rows("credit_card_bills", "account_id, statement_amount"),
+    ).toEqual([{ account_id: card, statement_amount: 300 }]);
+    expect(await rows("bank_transactions", "account_id")).toEqual([
+      { account_id: card },
+    ]);
+    expect(
+      (await db.prepare("PRAGMA foreign_key_check").all()).results,
+    ).toEqual([]);
+  });
+
   it("玉山即時授權與未入帳明細接到入帳，跨來源店名不同仍保留單筆及所有使用者設定", async () => {
     const sourceId = "credit:esun:1234";
     const card = bankAccountRecord(
@@ -926,12 +1386,17 @@ describe("同步資料完整性（隔離 D1）", () => {
     await db.batch([
       db
         .prepare(
-          "INSERT INTO bank_transaction_preferences VALUES (?, 1, 't', 't')",
+          "INSERT INTO bank_transaction_preferences (transaction_id, excluded_from_calculation, created_at, updated_at) VALUES (?, 1, 't', 't')",
         )
         .bind(pending.recordKey),
       db
         .prepare(
           "INSERT INTO classification_overrides VALUES ('esun-category', 'bank_transaction', ?, 'food', 't', 't')",
+        )
+        .bind(pending.recordKey),
+      db
+        .prepare(
+          "UPDATE bank_transaction_preferences SET note = '代墊同事午餐' WHERE transaction_id = ?",
         )
         .bind(pending.recordKey),
       db.prepare(
@@ -971,7 +1436,27 @@ describe("同步資料完整性（隔離 D1）", () => {
         amount: -252,
         authorizedAt: "2026-10-04T16:30:00Z",
         calculationPreference: 1,
+        note: "代墊同事午餐",
       },
+    ]);
+    // 備註搬到入帳交易；之後重送同一組配對不會把舊內容再附加回使用者改過的備註。
+    await db
+      .prepare(
+        "UPDATE bank_transaction_preferences SET note = '代墊同事午餐，已收回' WHERE transaction_id = ?",
+      )
+      .bind(posted.recordKey)
+      .run();
+    await write([pending, history, posted]);
+    expect(
+      (
+        await db
+          .prepare(
+            "SELECT transaction_id, note FROM bank_transaction_preferences WHERE note IS NOT NULL",
+          )
+          .all()
+      ).results,
+    ).toEqual([
+      { transaction_id: posted.recordKey, note: "代墊同事午餐，已收回" },
     ]);
     expect(
       await db
@@ -1019,6 +1504,10 @@ describe("同步資料完整性（隔離 D1）", () => {
             amount: -252,
             currency: "TWD",
             description: name,
+            // Authorizations stored before card columns existed have no card.
+            ...(status === "posted"
+              ? { cardLast4: "1234", cardName: "合成卡" }
+              : {}),
             raw: { cardLast4: "1234", authorizationHash },
           },
           now,
@@ -1052,7 +1541,12 @@ describe("同步資料完整性（隔離 D1）", () => {
           .bind(p.recordKey),
         db
           .prepare(
-            "INSERT INTO bank_transaction_preferences VALUES (?, 1, 't', 't')",
+            "INSERT INTO bank_transaction_preferences (transaction_id, excluded_from_calculation, created_at, updated_at) VALUES (?, 1, 't', 't')",
+          )
+          .bind(p.recordKey),
+        db
+          .prepare(
+            "UPDATE bank_transaction_preferences SET note = '房租' WHERE transaction_id = ?",
           )
           .bind(p.recordKey),
         db.prepare(
@@ -1074,11 +1568,16 @@ describe("同步資料完整性（隔離 D1）", () => {
       expect(
         await db
           .prepare(
-            "SELECT description, status FROM bank_transactions WHERE id = ?",
+            "SELECT description, status, card_last4, card_name FROM bank_transactions WHERE id = ?",
           )
           .bind(target)
           .first(),
-      ).toEqual({ description: "posted1", status: "posted" });
+      ).toEqual({
+        description: "posted1",
+        status: "posted",
+        card_last4: "1234",
+        card_name: "合成卡",
+      });
       expect(
         await db
           .prepare(
@@ -1094,6 +1593,15 @@ describe("同步資料完整性（隔離 D1）", () => {
           )
           .first("transaction_id"),
       ).toBe(target);
+      expect(
+        (
+          await db
+            .prepare(
+              "SELECT transaction_id, note FROM bank_transaction_preferences WHERE note IS NOT NULL",
+            )
+            .all()
+        ).results,
+      ).toEqual([{ transaction_id: target, note: "房租" }]);
       expect(await listBankTransactions(db, 20)).toHaveLength(
         scenario === "授權碼不同" ? 3 : 2,
       );
@@ -1113,6 +1621,257 @@ describe("同步資料完整性（隔離 D1）", () => {
       ).toEqual([]);
     },
   );
+
+  it.each(["結帳後首次回傳", "已留下重複列", "帳單缺消費日"])(
+    "中信無授權碼明細由未出帳改為帳單回傳（%s）時合併為原列，仍在回傳的同額明細不合併",
+    async (scenario) => {
+      const sourceId = "credit:ctbc:main";
+      const card = bankAccountRecord(
+        "ctbc",
+        { sourceId, accountType: "credit", currency: "TWD" },
+        now,
+      );
+      const make = (
+        identity: string,
+        description = "電子支付繳",
+        cardLast4 = "1234",
+      ) =>
+        bankTransactionRecord(
+          "ctbc",
+          {
+            accountId: sourceId,
+            sourceId: `ctbc:card:tx:${identity}:1`,
+            authorizedAt:
+              scenario === "帳單缺消費日" && identity === "statement"
+                ? undefined
+                : "2026-10-05",
+            postedDate: "2026-10-05",
+            status: "posted",
+            amount: 3320,
+            currency: "TWD",
+            description,
+            raw: { cardLast4 },
+          },
+          now,
+        );
+      const unbilled = make("unbilled");
+      const statement = make("statement");
+      const write = async (records: SyncWriteRecord[]) =>
+        persistStagedSyncWrite(
+          db,
+          await prepareCtbcAuthorizationWrite(db, records),
+        );
+      await write([card, unbilled]);
+      await db
+        .prepare(
+          "INSERT INTO classification_overrides VALUES ('ctbc-payment', 'bank_transaction', ?, 'food', 't', 't')",
+        )
+        .bind(unbilled.recordKey)
+        .run();
+      if (scenario === "已留下重複列")
+        await persistStagedSyncWrite(db, { records: [statement] });
+      for (let sync = 0; sync < 2; sync++) {
+        await write([statement]);
+        expect(
+          (
+            await db
+              .prepare(
+                "SELECT id, amount, status FROM bank_transactions WHERE connector_id = 'ctbc'",
+              )
+              .all()
+          ).results,
+        ).toEqual([{ id: unbilled.recordKey, amount: 3320, status: "posted" }]);
+      }
+      expect(
+        await db
+          .prepare(
+            "SELECT target_id FROM classification_overrides WHERE id = 'ctbc-payment'",
+          )
+          .first("target_id"),
+      ).toBe(unbilled.recordKey);
+      // A second identical payment still returned by the unbilled feed is a
+      // separate transaction, and a different description never merges.
+      const second = make("unbilled-second");
+      await write([statement, second]);
+      await write([statement, second, make("fee", "年費")]);
+      expect(await listBankTransactions(db, 20)).toHaveLength(3);
+      // Counterparts are found by card, not by position in the response.
+      const cards = ["1111", "2222"];
+      await write(cards.map((card) => make(`old-${card}`, "循環利息", card)));
+      await write(
+        [...cards]
+          .reverse()
+          .map((card) => make(`new-${card}`, "循環利息", card)),
+      );
+      expect(
+        (
+          await db
+            .prepare(
+              "SELECT id FROM bank_transactions WHERE description = '循環利息' ORDER BY json_extract(raw_payload, '$.cardLast4')",
+            )
+            .all()
+        ).results,
+      ).toEqual(
+        cards.map((card) => ({
+          id: make(`old-${card}`, "循環利息", card).recordKey,
+        })),
+      );
+      // A row that could also belong to a returned row outside the group is
+      // not merged by count alone.
+      await write(
+        ["3333", ""].map((card) => make(`a-${card}`, "手續費", card)),
+      );
+      await write(
+        ["3333", "3333", "4444"].map((card, index) =>
+          make(`b-${index}`, "手續費", card),
+        ),
+      );
+      expect(
+        await db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM bank_transactions WHERE description = '手續費'",
+          )
+          .first("count"),
+      ).toBe(5);
+      expect(
+        (await db.prepare("PRAGMA foreign_key_check").all()).results,
+      ).toEqual([]);
+    },
+  );
+
+  it("將來銀行 tradeID 重新編號不新增交易，舊識別留下的重複列併回並保留設定與時間", async () => {
+    const trade = (
+      tradeID: number,
+      time: string,
+      amount: number,
+      tradeChannel = "PXPAY-P",
+    ) => ({
+      tradeID,
+      tradeAmount: amount,
+      tradeDateTime: time,
+      tradeChannel,
+      detail: { summary: "儲值付款" },
+    });
+    const parse = (...months: unknown[][]) =>
+      parseNextbankMainAccount(
+        {
+          mainAccount: {
+            accountId: "00012345672730",
+            workingBalance: 5000,
+            availableBalance: 5000,
+          },
+        },
+        months.map((trades) => ({ trades })),
+        new Date("2026-11-13T08:00:00+08:00"),
+      );
+    const write = async (data: ReturnType<typeof parse>) => {
+      const prepared = await prepareNextbankTransactionWrite(db, [
+        ...data.bankAccounts.map((account) =>
+          bankAccountRecord("nextbank", account, now),
+        ),
+        ...data.bankTransactions.map((transaction) =>
+          bankTransactionRecord("nextbank", transaction, now),
+        ),
+      ]);
+      await persistStagedSyncWrite(db, prepared);
+    };
+    const rows = async () =>
+      (
+        await db
+          .prepare(
+            "SELECT id, authorized_at, amount, status FROM bank_transactions WHERE connector_id = 'nextbank' ORDER BY authorized_at, amount",
+          )
+          .all<{ id: string; authorized_at: string; amount: number }>()
+      ).results;
+    // Rows written by the tradeID-based identity: one trade stored three
+    // times, the first while it was still an authorization with a time.
+    const first = parse([trade(1, "2026-11-03 13:56:31", -916)]);
+    const account = first.bankAccounts[0]!;
+    const legacy = (identity: string, authorizedAt: string, date: string) =>
+      bankTransactionRecord(
+        "nextbank",
+        {
+          accountId: account.sourceId,
+          sourceId: `nextbank:tx:${identity}`,
+          authorizedAt,
+          postedDate: authorizedAt.slice(0, 10),
+          amount: -916,
+          currency: "TWD",
+          status: "posted",
+        },
+        date,
+      );
+    const original = legacy(
+      "legacy-1",
+      "2026-11-03T13:56:31+08:00",
+      "2026-11-04T08:00:00+08:00",
+    );
+    const outside = legacy(
+      "legacy-old",
+      "2026-07-03",
+      "2026-07-04T08:00:00+08:00",
+    );
+    await persistStagedSyncWrite(db, {
+      records: [
+        bankAccountRecord("nextbank", account, now),
+        original,
+        legacy("legacy-2", "2026-11-03", "2026-11-10T08:00:00+08:00"),
+        legacy("legacy-3", "2026-11-03", "2026-11-11T08:00:00+08:00"),
+        outside,
+      ],
+    });
+    await db
+      .prepare(
+        "INSERT INTO classification_overrides VALUES ('nextbank-category', 'bank_transaction', ?, 'food', 't', 't')",
+      )
+      .bind(original.recordKey)
+      .run();
+    // The posted trade now arrives date-only.
+    await write(parse([trade(1, "2026-11-03", -916)]));
+    const merged = await rows();
+    expect(merged.map((row) => [row.authorized_at, row.amount])).toEqual([
+      ["2026-07-03", -916],
+      ["2026-11-03T13:56:31+08:00", -916],
+    ]);
+    expect(merged[0]!.id).toBe(outside.recordKey);
+    expect(
+      await db
+        .prepare(
+          "SELECT target_id FROM classification_overrides WHERE category_id = 'food'",
+        )
+        .first("target_id"),
+    ).toBe(merged[1]!.id);
+    // Newer trades renumber the earlier one; a same-day same-amount trade is
+    // still a second transaction.
+    for (let sync = 0; sync < 2; sync++)
+      await write(
+        parse([
+          trade(1, "2026-11-09 21:35:17", -27),
+          trade(2, "2026-11-09 13:05:30", -916),
+          trade(3, "2026-11-09 13:05:12", 2000, "TRANSFERIN"),
+          trade(4, "2026-11-03 18:00:00", -916),
+          trade(5, "2026-11-03", -916),
+          // The same listing repeated in the responses is one transaction.
+          trade(5, "2026-11-03 13:56:31", -916, "UNBILLED"),
+        ]),
+      );
+    expect(
+      parse([
+        trade(5, "2026-11-03", -916),
+        trade(5, "2026-11-03 13:56:31", -916, "UNBILLED"),
+      ]).bankTransactions,
+    ).toMatchObject([
+      { status: "posted", authorizedAt: "2026-11-03T13:56:31+08:00" },
+    ]);
+    const final = await rows();
+    expect(final).toHaveLength(6);
+    expect(final.find((row) => row.id === merged[1]!.id)).toMatchObject({
+      authorized_at: "2026-11-03T13:56:31+08:00",
+    });
+    expect(
+      (await db.prepare("PRAGMA foreign_key_check").all()).results,
+    ).toEqual([]);
+  });
 
   it("中信兩端都已連結發票時保留原交易與決定，不刪除衝突；配對準備後才新增的衝突使 batch 回滾", async () => {
     const sourceId = "credit:ctbc:main";
@@ -1253,7 +2012,7 @@ describe("同步資料完整性（隔離 D1）", () => {
       await db.batch([
         db
           .prepare(
-            "INSERT INTO bank_transaction_preferences VALUES (?, ?, 't', 't')",
+            "INSERT INTO bank_transaction_preferences (transaction_id, excluded_from_calculation, created_at, updated_at) VALUES (?, ?, 't', 't')",
           )
           .bind(id, excluded),
         db
@@ -1331,6 +2090,167 @@ describe("同步資料完整性（隔離 D1）", () => {
     );
   });
 
+  it("彰化銀行：信用卡明細在帳單視窗移動、缺期與分期下不重複也不互相覆寫；還清的貸款停用、再出現時恢復", async () => {
+    await db
+      .prepare(
+        "INSERT INTO connector_settings (id, connector_id, encrypted_config, sync_cursor, created_at, updated_at) VALUES ('chb', 'chb', 'config', 'old-cursor', 't', 't')",
+      )
+      .run();
+    // 合成資料，欄位依實機回應。
+    const row = (
+      trxnDate: string,
+      postDate: string,
+      memo: string,
+      billAmt: string,
+    ) => ({
+      trxnDate,
+      postDate,
+      memo,
+      trxnAmt: billAmt,
+      trxnCurr: "TWD",
+      billAmt,
+      chNO: "1234",
+    });
+    const statement = (stmtDate: string, info: unknown[]) => ({
+      stmtDate,
+      dueDate: "",
+      begBal: "0",
+      pmtBal: "0",
+      adjustBal: "0",
+      prinBal: "0",
+      totalCurrentBal: "0",
+      minRepay: "0",
+      info,
+    });
+    const loan = {
+      accTypeName: "信用貸款",
+      account: "0000-99-12345-6-0001",
+      moneyType: "TWD",
+      actBal: "2,000.00",
+      key: "0000991234560001~~~00~~~",
+    };
+    const write = async (
+      payload: Partial<ChbPayloads>,
+      encryptedConfig = "config",
+    ) => {
+      const data = parseChbData(
+        { twTransactions: [], fcTransactions: [], ...payload },
+        new Date("2026-10-01T04:00:00Z"),
+      );
+      const guard = { connectorId: "chb", encryptedConfig } as const;
+      return persistStagedSyncWrite(db, {
+        records: [
+          ...data.bankAccounts.map((item) =>
+            bankAccountRecord("chb", item, now),
+          ),
+          ...data.bankBalanceSnapshots.map((item) =>
+            bankBalanceSnapshotRecord("chb", item, now),
+          ),
+          ...data.bankTransactions.map((item) =>
+            bankTransactionRecord("chb", item, now),
+          ),
+          ...data.creditCardBills.map((item) =>
+            creditCardBillRecord("chb", item, now),
+          ),
+        ],
+        settingsGuard: guard,
+        afterPromoteStatements: [
+          linkCanonicalBankAccountsStatement(db, guard),
+          ...(data.loanSourceIds
+            ? [
+                deactivateMissingChbLoanAccountsStatement(
+                  db,
+                  data.loanSourceIds,
+                  now,
+                  guard,
+                ),
+              ]
+            : []),
+        ],
+      });
+    };
+    const stored = async () =>
+      (
+        await db
+          .prepare(
+            "SELECT amount, posted_date, description FROM bank_transactions WHERE connector_id = 'chb' ORDER BY source_id",
+          )
+          .all<Record<string, unknown>>()
+      ).results;
+
+    // 同卡、同消費日、同金額的兩筆真實消費：X 在九月帳單，Y 在十月帳單。
+    const x = statement("2026/09/30", [
+      row("2026/09/28", "2026/09/29", "X", "100.00"),
+    ]);
+    const y = statement("2026/10/31", [
+      row("2026/09/28", "2026/10/02", "Y", "100.00"),
+    ]);
+    const both = [
+      { amount: -100, posted_date: "2026-09-29", description: "X" },
+      { amount: -100, posted_date: "2026-10-02", description: "Y" },
+    ];
+    await write({ card: { bills: [y, x] } });
+    expect(await stored()).toEqual(both);
+    // 重抓相同資料不增加交易；九月帳單沒有取得或已離開視窗時，Y 不會改用 X 的 ID 覆寫 X。
+    expect((await write({ card: { bills: [y, x] } })).bankTransactions).toBe(0);
+    await write({ card: { bills: [y] } });
+    expect(await stored()).toEqual(both);
+
+    // 分期：每期一列，消費日與金額相同。每次同步只帶最近三期，六期後要有六筆。
+    const months = ["03", "04", "05", "06", "07", "08"];
+    const installment = (month: string) =>
+      statement(`2026/${month}/28`, [
+        row("2026/03/10", `2026/${month}/11`, `分期 ${month}`, "1,000.00"),
+      ]);
+    for (let end = 1; end <= months.length; end += 1) {
+      await write({
+        card: {
+          bills: months
+            .slice(Math.max(0, end - 3), end)
+            .map(installment)
+            .reverse(),
+        },
+      });
+    }
+    const rows = await stored();
+    expect(
+      rows
+        .filter((item) => item.amount === -1000)
+        .map((item) => item.description),
+    ).toEqual(months.map((month) => `分期 ${month}`));
+    expect(rows.reduce((sum, item) => sum + Number(item.amount), 0)).toBe(
+      -6200,
+    );
+
+    // 貸款：清單完整且沒有這筆時停用，保留快照；查無資料（不完整）時不動；再出現時恢復。
+    const loanState = async () =>
+      (
+        await db
+          .prepare(
+            "SELECT inactive_at FROM bank_accounts WHERE connector_id = 'chb' AND account_type = 'loan'",
+          )
+          .all<{ inactive_at: string | null }>()
+      ).results.map((item) => item.inactive_at);
+    await write({
+      loans: { generalLoanSuccess: true, generalLoanData: [loan] },
+    });
+    expect(await loanState()).toEqual([null]);
+    await write({ loans: {} });
+    expect(await loanState()).toEqual([null]);
+    await write({ loans: { generalLoanSuccess: true, generalLoanData: [] } });
+    expect(await loanState()).toEqual([now]);
+    await write({
+      loans: { generalLoanSuccess: true, generalLoanData: [loan] },
+    });
+    expect(await loanState()).toEqual([null]);
+    // 同步期間設定已變更：暫存資料被丟棄，也不停用貸款。
+    await write(
+      { loans: { generalLoanSuccess: true, generalLoanData: [] } },
+      "changed",
+    );
+    expect(await loanState()).toEqual([null]);
+  });
+
   it("台新 promotion 失敗一起回滾配對與 cursor，憑證變更後舊同步也不能移動偏好", async () => {
     await taishinSettings();
     const pending = parseTaishinCreditCardData(
@@ -1364,7 +2284,7 @@ describe("同步資料完整性（隔離 D1）", () => {
         finalizeStatements: [
           finalize,
           db.prepare(
-            "INSERT INTO bank_transaction_preferences VALUES ('missing', 1, 't', 't')",
+            "INSERT INTO bank_transaction_preferences (transaction_id, excluded_from_calculation, created_at, updated_at) VALUES ('missing', 1, 't', 't')",
           ),
         ],
       }),
@@ -1476,9 +2396,15 @@ describe("同步資料完整性（隔離 D1）", () => {
     ).toBe(true);
     expect(accounts.find((row) => row.currency === "TWD")).toMatchObject({
       accountLast4: "1234",
-      accountName: "末四碼 1234",
+      accountName: "綜合存款 末四碼 1234",
       balance: 2000,
     });
+    // API 顯示層保留連接器組好的「帳戶種類 末四碼」，不改回只有末碼。
+    expect(
+      (await getBankAccounts(db)).find(
+        (row) => row.connectorId === "taishin" && row.currency === "TWD",
+      )?.accountName,
+    ).toBe("綜合存款 末四碼 1234");
     const cathayLoanSourceId = "loan:cathaybk:0000000000000001";
     await persistStagedSyncWrite(db, {
       records: [
@@ -1528,7 +2454,7 @@ describe("同步資料完整性（隔離 D1）", () => {
     ).toBe(1);
     await db
       .prepare(
-        "INSERT INTO bank_transaction_preferences VALUES ('sinopac:purchase', 1, 'created', 'updated')",
+        "INSERT INTO bank_transaction_preferences (transaction_id, excluded_from_calculation, created_at, updated_at) VALUES ('sinopac:purchase', 1, 'created', 'updated')",
       )
       .run();
     for (const records of [
@@ -1565,44 +2491,266 @@ describe("同步資料完整性（隔離 D1）", () => {
       excluded_from_calculation: 1,
       created_at: "created",
       updated_at: "updated",
+      note: null,
     });
   });
 
-  it("後續資料缺少繳款欄位時保留已確認的繳款資料", async () => {
-    const bill: SyncWriteRecord = {
-      entityType: "credit_card_bill",
-      recordKey: "sinopac:bill",
-      payload: {
-        id: "sinopac:bill",
-        connector_id: "sinopac",
-        account_id: account.recordKey,
-        source_id: "bill",
-        billing_period: "2026-09",
+  it.each(["sinopac", "cathaybk", "esun", "skbank"])(
+    "%s 後續帳單缺欄保留已知資料，零值可更新且已繳不回退",
+    async (connectorId) => {
+      const card: SyncWriteRecord = {
+        ...account,
+        recordKey: `${connectorId}:card`,
+        payload: {
+          ...account.payload,
+          id: `${connectorId}:card`,
+          connector_id: connectorId,
+        },
+      };
+      const bill: SyncWriteRecord = {
+        entityType: "credit_card_bill",
+        recordKey: `${connectorId}:bill`,
+        payload: {
+          id: `${connectorId}:bill`,
+          connector_id: connectorId,
+          account_id: card.recordKey,
+          source_id: "bill",
+          billing_period: "2026-09",
+          statement_amount: 1000,
+          minimum_payment: 75,
+          paid_amount: 1000,
+          payment_due_date: "2026-10-05",
+          statement_closing_date: "2026-09-20",
+          is_paid: 1,
+          currency: "TWD",
+          raw_payload: "{}",
+          created_at: now,
+          updated_at: now,
+        },
+      };
+      await persistStagedSyncWrite(db, { records: [card, bill] });
+      const retainedFields = {
         statement_amount: 1000,
+        minimum_payment: 75,
         paid_amount: 1000,
+        payment_due_date: "2026-10-05",
+        statement_closing_date: "2026-09-20",
         is_paid: 1,
-        currency: "TWD",
-        raw_payload: "{}",
-        created_at: now,
-        updated_at: now,
+      };
+      const selectBill = () =>
+        db
+          .prepare(
+            "SELECT statement_amount, minimum_payment, paid_amount, payment_due_date, statement_closing_date, is_paid FROM credit_card_bills WHERE id = ?",
+          )
+          .bind(bill.recordKey)
+          .first();
+      for (const missing of [null, undefined]) {
+        await persistStagedSyncWrite(db, {
+          records: [
+            {
+              ...bill,
+              payload: {
+                ...bill.payload,
+                statement_amount: missing,
+                minimum_payment: missing,
+                paid_amount: missing,
+                payment_due_date: missing,
+                statement_closing_date: missing,
+                is_paid: missing,
+              },
+            },
+          ],
+        });
+        expect(await selectBill()).toEqual(retainedFields);
+      }
+      await persistStagedSyncWrite(db, {
+        records: [
+          {
+            ...bill,
+            payload: {
+              ...bill.payload,
+              statement_amount: 0,
+              minimum_payment: 0,
+              paid_amount: 0,
+              payment_due_date: "2026-10-06",
+              statement_closing_date: "2026-09-21",
+              is_paid: 0,
+            },
+          },
+        ],
+      });
+      expect(await selectBill()).toEqual({
+        statement_amount: 0,
+        minimum_payment: 0,
+        paid_amount: 0,
+        payment_due_date: "2026-10-06",
+        statement_closing_date: "2026-09-21",
+        is_paid: 1,
+      });
+    },
+  );
+  it.each([
+    { unpaidAmount: 400, paidAmount: 600, status: "Unmapped", isPaid: 0 },
+    { unpaidAmount: 0, paidAmount: 1000, status: "Payed", isPaid: 1 },
+  ])(
+    "國泰當期 $isPaid 後由歷史同 key 原位更新並保留繳款欄位",
+    async ({ unpaidAmount, paidAmount, status, isPaid }) => {
+      const sourceId = "credit:cathaybk:main";
+      const current = parseCathayCurrentBills(
+        {
+          success: true,
+          returnCode: "0000",
+          content: {
+            recentBillDate: "2026-09-20",
+            twBillInfo: { unPaidAmount: unpaidAmount, paidAmount },
+          },
+        },
+        {
+          success: true,
+          returnCode: "0000",
+          content: {
+            currencyBillInfoList: [
+              {
+                currency: "TWD",
+                currencyDataType: "TWD",
+                currentMinPaymentAmount: 75,
+              },
+            ],
+          },
+        },
+        {
+          success: true,
+          returnCode: "0000",
+          content: {
+            dueDate: "2026-10-05",
+            twdBillDetail: { payBillStatus: status },
+          },
+        },
+        sourceId,
+      );
+      const history = parseCathayHistoryBills(
+        [
+          {
+            billDate: "2026-09-19",
+            twdAmount: 1234,
+            usdAmount: null,
+            billStatus: "",
+          },
+        ],
+        sourceId,
+        "2026-09-20",
+      ).map((bill) => ({ ...bill, sourceId: "history:2026-09:TWD" }));
+      const first = creditCardBillRecord(
+        "cathaybk",
+        current.creditCardBills[0],
+        "2026-09-01T00:00:00Z",
+      );
+      const cathayAccount = bankAccountRecord(
+        "cathaybk",
+        {
+          sourceId,
+          institutionName: "國泰世華銀行",
+          accountType: "credit",
+          currency: "TWD",
+        },
+        now,
+      );
+      await persistStagedSyncWrite(db, { records: [cathayAccount, first] });
+      const before = await db
+        .prepare("SELECT id, created_at FROM credit_card_bills")
+        .first<{ id: string; created_at: string }>();
+      await persistStagedSyncWrite(db, {
+        records: [
+          creditCardBillRecord("cathaybk", history[0], "2026-09-02T00:00:00Z"),
+        ],
+      });
+      expect(
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM credit_card_bills")
+          .first("n"),
+      ).toBe(1);
+      expect(
+        await db
+          .prepare(
+            "SELECT id, source_id, statement_amount, minimum_payment, paid_amount, is_paid, payment_due_date, statement_closing_date, raw_payload, created_at, updated_at FROM credit_card_bills",
+          )
+          .first(),
+      ).toEqual({
+        id: before!.id,
+        source_id: history[0].sourceId,
+        statement_amount: 1234,
+        minimum_payment: 75,
+        paid_amount: paidAmount,
+        is_paid: isPaid,
+        payment_due_date: "2026-10-05",
+        statement_closing_date: "2026-09-19",
+        raw_payload: JSON.stringify(history[0].raw),
+        created_at: before!.created_at,
+        updated_at: "2026-09-02T00:00:00Z",
+      });
+    },
+  );
+  it.each([
+    [null, 1000],
+    [undefined, 1000],
+    [Number.NaN, 1000],
+    [Number.POSITIVE_INFINITY, 1000],
+    ["123", 1000],
+    [0, 0],
+    [-1, -1],
+  ])("國泰歷史帳單金額 %s 的保留與有效更新", async (amount, expectedAmount) => {
+    const sourceId = "credit:cathaybk:invalid-amount";
+    const current = parseCathayCurrentBills(
+      {
+        success: true,
+        returnCode: "0000",
+        content: {
+          recentBillDate: "2026-09-20",
+          twBillInfo: { unPaidAmount: 1, paidAmount: 999 },
+        },
       },
-    };
-    await persistStagedSyncWrite(db, { records: [account, bill] });
+      null,
+      null,
+      sourceId,
+    ).creditCardBills[0];
     await persistStagedSyncWrite(db, {
       records: [
+        bankAccountRecord(
+          "cathaybk",
+          {
+            sourceId,
+            institutionName: "國泰世華銀行",
+            accountType: "credit",
+            currency: "TWD",
+          },
+          now,
+        ),
+        creditCardBillRecord("cathaybk", current, now),
+      ],
+    });
+    const parsed = parseCathayHistoryBills(
+      [
         {
-          ...bill,
-          payload: { ...bill.payload, paid_amount: null, is_paid: null },
+          billDate: "2026-09-20",
+          twdAmount: amount as unknown as number,
+          usdAmount: null,
+          billStatus: "",
         },
+      ],
+      sourceId,
+      "2026-09-20",
+    )[0];
+    await persistStagedSyncWrite(db, {
+      records: [
+        creditCardBillRecord("cathaybk", parsed, "2026-09-02T00:00:00Z"),
       ],
     });
     expect(
       await db
-        .prepare("SELECT paid_amount, is_paid FROM credit_card_bills")
-        .first(),
-    ).toEqual({ paid_amount: 1000, is_paid: 1 });
+        .prepare("SELECT statement_amount FROM credit_card_bills")
+        .first("statement_amount"),
+    ).toBe(expectedAmount);
   });
-
   it("暫存後變更憑證時，舊同步不能寫入金融資料或覆蓋新憑證與 cursor", async () => {
     const records = [account, transaction("posted")];
     await stageSyncWriteRecords(db, "stale-run", records);

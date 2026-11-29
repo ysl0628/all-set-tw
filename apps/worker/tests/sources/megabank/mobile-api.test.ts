@@ -1,11 +1,5 @@
-import {
-  constants,
-  createCipheriv,
-  generateKeyPairSync,
-  privateDecrypt,
-  randomBytes,
-} from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
 import {
   createMegabankConnector,
   prepareMegabankCaptcha,
@@ -14,11 +8,10 @@ import { credentials, payloads } from "./fixtures/payloads";
 
 const LOGOUT = "/fco/fco02011/logout";
 const GETVERIFYCODE = "/fco/fco00001/getverifycode";
-const CAPTCHA = "/fco/fco00001/captcha";
 const LOAN_HOME = "/fln/fln01001/home";
 
 // 建立一組合成 RSA 金鑰，模擬銀行 e2ee 回傳的 cipherToken。
-const { publicKey, privateKey } = generateKeyPairSync("rsa", {
+const { publicKey } = generateKeyPairSync("rsa", {
   modulusLength: 1024,
 });
 const jwk = publicKey.export({ format: "jwk" });
@@ -44,6 +37,7 @@ function createFakeBank() {
       success?: boolean;
     },
     noCards: false,
+    cardQueryResponse: undefined as Record<string, unknown> | undefined,
     loanInfo: undefined as unknown[] | undefined,
     loanResponse: { code: "0000", rsData: {} } as Record<string, unknown>,
     requests: [] as string[],
@@ -141,9 +135,10 @@ function createFakeBank() {
             : { code: "0000", ...(payloads.cardHome as object) };
       } else if (resource === "/fao/fao01010/query") {
         response =
-          state.malformedResource === resource
+          state.cardQueryResponse ??
+          (state.malformedResource === resource
             ? { code: "0000", rsData: {} }
-            : { code: "0000", ...(payloads.cardTransactions as object) };
+            : { code: "0000", ...(payloads.cardTransactions as object) });
       } else if (resource === "/fao/fao01001/query") {
         response = {
           code: "0000",
@@ -239,9 +234,10 @@ describe("兆豐貸款同步", () => {
     )!;
     expect(mortgage).toBeDefined();
     expect(personalLoan).toBeDefined();
-    expect(mortgage.accountName).toMatch(/長擔購置住宅放款 末四碼 1111/);
+    expect(mortgage.accountName).toBe("房屋貸款 末四碼 1111");
     expect(mortgage.raw).toEqual({
       last4: "1111",
+      productName: "長擔購置住宅放款",
       initialAmount: 10_000_000,
       totalPeriods: 480,
       remainingPeriods: 466,
@@ -301,5 +297,89 @@ describe("兆豐貸款同步", () => {
       await freshSyncConfig(bank.fetcher),
     );
     expect(bank.state.requests).not.toContain(LOAN_HOME);
+  });
+});
+
+describe("兆豐信用卡消費查詢", () => {
+  const creditTransactions = (result: {
+    bankAccounts?: Array<{ accountType?: string; sourceId: string }>;
+    bankTransactions?: Array<{ accountId: string }>;
+  }) => {
+    const creditIds = new Set(
+      (result.bankAccounts ?? [])
+        .filter((account) => account.accountType === "credit")
+        .map((account) => account.sourceId),
+    );
+    return (result.bankTransactions ?? []).filter((transaction) =>
+      creditIds.has(transaction.accountId),
+    );
+  };
+
+  it("有卡但查詢期間沒有消費（1120 查無資料）時視為 0 筆，信用卡與存款照常同步", async () => {
+    const baseline = createFakeBank();
+    const expected = await createMegabankConnector(baseline.fetcher).sync(
+      await freshSyncConfig(baseline.fetcher),
+    );
+    expect(creditTransactions(expected).length).toBeGreaterThan(0);
+
+    const bank = createFakeBank();
+    bank.state.cardQueryResponse = { code: "1120", rsData: {} };
+    const result = await createMegabankConnector(bank.fetcher).sync(
+      await freshSyncConfig(bank.fetcher),
+    );
+    expect(creditTransactions(result)).toHaveLength(0);
+    expect(result.bankAccounts).toEqual(expected.bankAccounts);
+    expect(result.creditCardBills).toEqual(expected.creditCardBills);
+    expect(result.bankTransactions).toHaveLength(
+      (expected.bankTransactions ?? []).length -
+        creditTransactions(expected).length,
+    );
+  });
+
+  it.each([
+    ["rsData 為空物件", { code: "0000", rsData: {} }],
+    ["detailList 為 null", { code: "0000", rsData: { detailList: null } }],
+    ["沒有 rsData", { code: "0000" }],
+  ])(
+    "查詢成功（0000）但沒有消費清單（%s）時視為 0 筆，不誤判為格式變更",
+    async (_name, response) => {
+      const baseline = createFakeBank();
+      const expected = await createMegabankConnector(baseline.fetcher).sync(
+        await freshSyncConfig(baseline.fetcher),
+      );
+      const bank = createFakeBank();
+      bank.state.cardQueryResponse = response;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const result = await createMegabankConnector(bank.fetcher).sync(
+        await freshSyncConfig(bank.fetcher),
+      );
+      const events = warn.mock.calls.map(
+        ([line]) => JSON.parse(String(line)) as Record<string, unknown>,
+      );
+      warn.mockRestore();
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          event: "megabank_card_transactions_shape",
+          outcome: "treated_as_empty",
+          code: "0000",
+        }),
+      );
+      expect(creditTransactions(result)).toHaveLength(0);
+      expect(result.bankAccounts).toEqual(expected.bankAccounts);
+      expect(result.creditCardBills).toEqual(expected.creditCardBills);
+    },
+  );
+
+  it("查詢成功（0000）卻把消費放在其他清單欄位時仍視為格式變更並整次失敗", async () => {
+    const bank = createFakeBank();
+    bank.state.cardQueryResponse = {
+      code: "0000",
+      rsData: { recordList: [{ purchaseDate: "2026/11/01" }] },
+    };
+    await expect(
+      createMegabankConnector(bank.fetcher).sync(
+        await freshSyncConfig(bank.fetcher),
+      ),
+    ).rejects.toThrow("兆豐信用卡消費明細格式已變更，未更新資料。");
   });
 });

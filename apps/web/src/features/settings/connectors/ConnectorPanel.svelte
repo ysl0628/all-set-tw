@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, untrack } from "svelte";
-  import { toStore } from "svelte/store";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import {
     createMutation,
     createQuery,
@@ -17,6 +16,8 @@
   import CaptchaBankConnectionHelp from "./CaptchaBankConnectionHelp.svelte";
   import ConnectionProgress from "./ConnectionProgress.svelte";
   import CtbcVerification from "./CtbcVerification.svelte";
+  import SinotradeConnection from "./SinotradeConnection.svelte";
+  import UnlinkConnector from "./UnlinkConnector.svelte";
   import Card from "@/shared/ui/Card.svelte";
   import Button from "@/shared/ui/Button.svelte";
   import Input from "@/shared/ui/Input.svelte";
@@ -27,6 +28,10 @@
     type ConnectorCapability,
   } from "@taiwan-fin-hub/shared";
   import WeekdayPicker from "../components/WeekdayPicker.svelte";
+  import {
+    buildCredentialConfig,
+    selectDisplayValue,
+  } from "./credential-fields";
   import {
     formatScheduleWeekdays,
     syncIntervalLabel,
@@ -43,18 +48,28 @@
   } from "@/data/connectors/queries";
   import type {
     ConnectorId,
+    ConnectorSettings,
     QueuedSyncResponse,
     SyncJobRow,
     SyncTarget,
   } from "@/data/connectors/types";
   import { formatDateTime } from "@/shared/format/financial";
   import {
-    captchaBankFailure,
+    captchaBankFailureMessage,
     isManualCaptchaRequired,
-    isMegabankOtpRequired,
+    isBankOtpRequired,
     megabankOtpFailure,
     needsNextbankCaptcha,
   } from "./captcha-bank";
+
+  /** 非驗證碼銀行的底部說明；驗證碼銀行的說明在 CaptchaBankConnectionHelp。 */
+  const CONNECTOR_NOTES: Partial<Record<ConnectorId, string>> = {
+    tdcc: "排程同步不會在背景寄送驗證碼；登入失效時會標記為需要重新驗證。",
+    cathaybk:
+      "首次驗證會加入信任裝置；信任失效時需在手動同步中重新取得驗證碼。",
+    ctbc: "中信 App 核准只適用於當次登入，目前尚未支援網銀的信任瀏覽器功能。需要兩階段驗證時請在此完成；銀行仍可能要求再次核准或換密碼。",
+    dbs: "星展同步透過雲端瀏覽器呼叫網銀 API，以使用者代號與密碼登入；每次同步都重新登入，結束時登出，不會觸發簡訊驗證。信用卡只顯示已出帳應繳。",
+  };
 
   let {
     api,
@@ -62,25 +77,33 @@
     demoMode,
     title,
     embedded = false,
+    onUnlinked,
   }: {
     api: ApiClient;
     connectorId: ConnectorId;
     demoMode: boolean;
     title: string;
     embedded?: boolean;
+    /** 解除連結完成後關閉面板，來源回到「新增資料來源」清單。 */
+    onUnlinked: () => void;
   } = $props();
   const fields = $derived(connectorCatalog[connectorId].credentialFields);
   const qc = useQueryClient();
-  const settings = createQuery(
-    toStore(() => connectorSettingsQuery(() => api, connectorId)),
+  const settings = createQuery(() =>
+    connectorSettingsQuery(() => api, connectorId),
   );
-  const jobs = createQuery(syncJobsQuery(() => api));
-  const defaultSchedule = createQuery(syncScheduleQuery(() => api));
+  const jobs = createQuery(() => syncJobsQuery(() => api));
+  const defaultSchedule = createQuery(() => syncScheduleQuery(() => api));
   let values = $state<Record<string, string>>({});
   let focusedCredentialKeys = $state<Record<string, boolean>>({});
   let error = $state("");
   let otp = $state("");
   let ctbcVerificationBusy = $state(false);
+  let sinotradeVerificationBusy = $state(false);
+  let sinotradeCredentialsVersion = $state(0);
+  let sinotradeConnection = $state<{ connect: () => Promise<boolean> }>();
+  let sinotradeStartBusy = $state(false);
+  let sinotradeSyncAfterConnect = false;
   let tdccSetupStep = $state<"credentials" | "email" | "sms" | "complete">(
     "credentials",
   );
@@ -104,20 +127,21 @@
   let megabankOtp = $state("");
   let megabankOtpExpiresAt = $state<number | null>(null);
   let megabankOtpSecondsRemaining = $state(0);
-  const MEGABANK_OTP_WINDOW_MS = 3 * 60_000;
+  // 兆豐異地簡訊 3 分鐘；台北富邦雙重驗證 OTP 官方 300 秒，伺服器保留約 4.5 分鐘。
+  const otpWindowMs = $derived(
+    connectorId === "fubon" ? 4.5 * 60_000 : 3 * 60_000,
+  );
+  const otpBankName = $derived(connectorId === "fubon" ? "台北富邦" : "兆豐");
   let pendingSyncTarget = $state<SyncTarget>("default");
-  let einvoiceSyncQueued = $state(false);
-  let einvoiceSyncQueuedTimer: ReturnType<typeof setTimeout> | undefined;
-  let einvoiceSyncPolling = $state<"awaiting-active" | "active" | null>(null);
-  let einvoiceSyncPreviousLastRunAt = $state<string | null>(null);
-  let einvoiceSyncPollingTimer: ReturnType<typeof setTimeout> | undefined;
-  let tdccSyncQueued = $state(false);
-  let tdccSyncQueuedTimer: ReturnType<typeof setTimeout> | undefined;
-  let tdccSyncPolling = $state<"awaiting-active" | "active" | null>(null);
-  let tdccSyncPreviousLastRunAt = $state<string | null>(null);
-  let tdccSyncPollingTimer: ReturnType<typeof setTimeout> | undefined;
-  // 帶驗證碼／OTP 的接續同步仍是長請求；iPhone 鎖定畫面時 Safari 會中斷它（"Load failed"），但伺服器仍會跑完。
-  // 這時改為輪詢同步工作狀態，等背景結果出來再更新畫面，不把連線中斷當成同步失敗。
+  // 電子發票與集保以 Queue 分段同步；一個面板只對應一個來源，共用同一組追蹤狀態。
+  const durableRunSource = $derived(
+    connectorId === "einvoice" || connectorId === "tdcc",
+  );
+  let durableSyncQueued = $state(false);
+  let durableSyncQueuedTimer: ReturnType<typeof setTimeout> | undefined;
+  let durableSyncPolling = $state<"awaiting-active" | "active" | null>(null);
+  let durableSyncPreviousLastRunAt = $state<string | null>(null);
+  let durableSyncPollingTimer: ReturnType<typeof setTimeout> | undefined;
   let interruptedSync = $state<"polling" | "timeout" | null>(null);
   let interruptedSyncPreviousLastRunAt: string | null = null;
   let interruptedSyncDeadline = 0;
@@ -129,7 +153,7 @@
   let syncStartJobKnown = false;
   let destroyed = false;
   const job = $derived(
-    ($jobs.data ?? []).find(
+    (jobs.data ?? []).find(
       (j) => j.connectorId === connectorId && j.scope === "all",
     ),
   );
@@ -154,6 +178,18 @@
     if (job.lastStatus === "needs_user_action") return "需要處理";
     return "尚未同步";
   });
+  // 只在確認尚未設定時隱藏；設定查詢失敗或載入中不算，
+  // 重新查詢失敗時保留的舊快取也不算。
+  // 進行中、本次錯誤、中斷提示與保存的失敗原因仍需顯示。
+  const hideUnconfiguredSyncStatus = $derived(
+    settings.isSuccess &&
+      settings.data.configured === false &&
+      !job?.running &&
+      !error &&
+      !interruptedSync &&
+      job?.lastStatus !== "failed" &&
+      job?.lastStatus !== "needs_user_action",
+  );
   const syncBusyLabel = $derived(
     !syncBusy
       ? null
@@ -183,7 +219,7 @@
         !cathaySessionRetried
       ) {
         cathaySessionRetried = true;
-        $sync.mutate("default");
+        sync.mutate("default");
         return;
       }
       handleSyncFailure(failure);
@@ -203,13 +239,13 @@
       connectorId !== "nextbank" &&
       code === "MANUAL_CAPTCHA_REQUIRED" &&
       !bankCaptchaImage &&
-      !$prepareCaptchaBank.isPending
+      !prepareCaptchaBank.isPending
     )
       return code;
     if (
-      code === "MEGABANK_SMS_OTP_REQUIRED" &&
+      (code === "MEGABANK_SMS_OTP_REQUIRED" || code === "FUBON_OTP_REQUIRED") &&
       !megabankOtpStep &&
-      Date.parse(job.lastRunAt ?? "") + MEGABANK_OTP_WINDOW_MS > Date.now()
+      Date.parse(job.lastRunAt ?? "") + otpWindowMs > Date.now()
     )
       return code;
     if (
@@ -224,10 +260,8 @@
   });
   $effect(() => {
     if (!job?.running || destroyed) return;
-    if (connectorId === "einvoice" && einvoiceSyncPolling === null)
-      startEinvoiceSyncPolling();
-    if (connectorId === "tdcc" && tdccSyncPolling === null)
-      startTdccSyncPolling();
+    if (durableRunSource && durableSyncPolling === null)
+      startDurableSyncPolling();
   });
   // 需要使用者輸入驗證碼的來源，包含走 App API 的王道、將來與兆豐；依 catalog 的連接模式判斷。
   const captchaBank = $derived(
@@ -236,7 +270,7 @@
       connectorCatalog[connectorId].connectionMode === "api_captcha_session",
   );
   const captchaBankSessionAvailable = $derived(
-    captchaBank && Boolean($settings.data?.sessionAvailable),
+    captchaBank && Boolean(settings.data?.sessionAvailable),
   );
   const syncsCreditCardBills = $derived(
     (
@@ -245,16 +279,19 @@
     ).includes("credit_card_bill"),
   );
   const megabankOtpActive = $derived(
-    connectorId === "megabank" && megabankOtpStep,
+    (connectorId === "megabank" || connectorId === "fubon") && megabankOtpStep,
+  );
+  const otpPattern = $derived(
+    connectorId === "fubon" ? /^\d{6}$/ : /^\d{4,8}$/,
   );
   const tdccConnectionReady = $derived(
-    connectorId === "tdcc" && Boolean($settings.data?.sessionAvailable),
+    connectorId === "tdcc" && Boolean(settings.data?.sessionAvailable),
   );
   const tdccCredentialsComplete = $derived(
-    connectorId === "tdcc" && Boolean($settings.data?.credentialsComplete),
+    connectorId === "tdcc" && Boolean(settings.data?.credentialsComplete),
   );
   const cathayConnectionReady = $derived(
-    connectorId === "cathaybk" && Boolean($settings.data?.sessionAvailable),
+    connectorId === "cathaybk" && Boolean(settings.data?.sessionAvailable),
   );
   const cathayVerificationExpired = $derived(
     cathayVerificationSecondsRemaining !== null &&
@@ -273,37 +310,35 @@
             : "credentials",
   );
 
-  onMount(() =>
-    settings.subscribe((result) => {
-      for (const [key, value] of Object.entries(
-        result.data?.publicConfig ?? {},
-      )) {
+  $effect(() => {
+    const data = settings.data;
+    untrack(() => {
+      for (const [key, value] of Object.entries(data?.publicConfig ?? {})) {
         if (values[key] === undefined) values[key] = String(value);
       }
-      if (connectorId === "cathaybk" && result.data) {
-        if (result.data.sessionAvailable) {
+      if (connectorId === "cathaybk" && data) {
+        if (data.sessionAvailable) {
           cathayVerificationStep = "complete";
           cathayVerificationExpiresAt = null;
           cathayVerificationSecondsRemaining = null;
-        } else if (result.data.verificationPending) {
-          const channel = result.data.verificationChannel;
+        } else if (data.verificationPending) {
+          const channel = data.verificationChannel;
           cathayOtpChannel =
             channel === "email" || channel === "sms" ? channel : null;
           cathayVerificationStep = cathayOtpChannel ?? "choose";
-          cathayVerificationExpiresAt =
-            result.data.verificationExpiresAt ?? null;
+          cathayVerificationExpiresAt = data.verificationExpiresAt ?? null;
           updateCathayVerificationCountdown();
-        } else if (result.data.verificationExpiresAt) {
+        } else if (data.verificationExpiresAt) {
           cathayOtpChannel = null;
           cathayVerificationStep = "choose";
-          cathayVerificationExpiresAt = result.data.verificationExpiresAt;
+          cathayVerificationExpiresAt = data.verificationExpiresAt;
           updateCathayVerificationCountdown();
         } else if (cathayVerificationStep === "complete") {
           cathayVerificationStep = "idle";
         }
       }
-    }),
-  );
+    });
+  });
   onMount(() => {
     const timer = setInterval(() => {
       updateCathayVerificationCountdown();
@@ -329,37 +364,58 @@
   });
   onDestroy(() => {
     destroyed = true;
+    sinotradeSyncAfterConnect = false;
     stopInterruptedSyncPolling();
-    clearTimeout(einvoiceSyncQueuedTimer);
-    stopEinvoiceSyncPolling();
-    clearTimeout(tdccSyncQueuedTimer);
-    stopTdccSyncPolling();
+    clearTimeout(durableSyncQueuedTimer);
+    stopDurableSyncPolling();
   });
 
-  const save = createMutation({
+  const save = createMutation(() => ({
     mutationFn: (config: Record<string, unknown>) => {
+      if (
+        connectorId === "sinotrade" &&
+        (demoMode || sinotradeVerificationBusy || syncBusy || sync.isPending)
+      )
+        throw new Error("請等待目前的連線或同步操作完成後再儲存憑證。");
       if (!Object.keys(config).length) throw new Error("請先填寫欄位再儲存。");
       return api.put(`/api/connectors/${connectorId}/settings`, { config });
     },
     onSuccess: () => {
       error = "";
       if (connectorId === "cathaybk") resetCathayVerification();
+      if (connectorId === "sinotrade") {
+        sinotradeCredentialsVersion += 1;
+        sinotradeSyncAfterConnect = false;
+      }
       for (const field of fields) values[field.key] = "";
+      // 儲存成功即已設定；先更新快取，避免重新查詢完成前沿用舊的未設定狀態。
+      qc.setQueryData<ConnectorSettings>(
+        queryKeys.connectorSettings(connectorId),
+        (old) => old && { ...old, configured: true },
+      );
       qc.invalidateQueries({
         queryKey: queryKeys.connectorSettings(connectorId),
       });
       qc.invalidateQueries({ queryKey: queryKeys.syncJobs });
     },
     onError: (e) => (error = e instanceof Error ? e.message : "儲存失敗"),
-  });
-  const updateJob = createMutation({
+  }));
+  const updateJob = createMutation(() => ({
     mutationFn: (payload: Record<string, unknown>) =>
       api.patch(`/api/sync-jobs/${connectorId}/all`, payload),
     onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.syncJobs }),
-  });
-  const sync = createMutation({
+  }));
+  const sync = createMutation(() => ({
     mutationFn: (target: SyncTarget) => {
       if (demoMode) throw new Error("Demo site 已停用連接器同步。");
+      if (
+        connectorId === "sinotrade" &&
+        (sinotradeVerificationBusy ||
+          save.isPending ||
+          settings.data?.verificationPending ||
+          !settings.data?.credentialsComplete)
+      )
+        throw new Error("請先儲存登入憑證並完成連線驗證。");
       if (captchaBank) {
         if (connectorId === "nextbank") bankOperation = "sync";
         bankCaptchaImage = "";
@@ -384,14 +440,9 @@
     },
     onSuccess: (data) => {
       error = "";
-      if (connectorId === "einvoice") {
-        showEinvoiceSyncQueued();
-        startEinvoiceSyncPolling();
-        return;
-      }
-      if (connectorId === "tdcc") {
-        showTdccSyncQueued();
-        startTdccSyncPolling();
+      if (durableRunSource) {
+        showDurableSyncQueued();
+        startDurableSyncPolling();
         return;
       }
       if (data?.status === "queued") trackedManualRunId = data.runId;
@@ -409,7 +460,7 @@
       handleSyncFailure(e);
     },
     onSettled: () => qc.invalidateQueries({ queryKey: queryKeys.syncJobs }),
-  });
+  }));
   /** 背景手動同步完成；與原本同步請求成功後的畫面更新相同。 */
   function finishManualSync() {
     error = "";
@@ -445,11 +496,11 @@
         return;
       }
     }
-    if (connectorId === "megabank" && isMegabankOtpRequired(e)) {
+    if (isBankOtpRequired(connectorId, e)) {
       enterMegabankOtp(
         e instanceof Error && e.message
           ? e.message
-          : "兆豐銀行已寄出簡訊驗證碼，請於三分鐘內輸入。",
+          : `${otpBankName}銀行已寄出驗證碼，請於時限內輸入。`,
         megabankOtpExpiresAt,
       );
       qc.invalidateQueries({
@@ -460,9 +511,9 @@
     error = e instanceof Error ? e.message : "同步失敗";
     if (captchaBank && isManualCaptchaRequired(e)) {
       // 自動辨識失敗：直接取得人工驗證碼，不再重試自動登入
-      $prepareCaptchaBank.mutate();
+      prepareCaptchaBank.mutate();
     } else if (needsNextbankCaptcha(connectorId, e)) {
-      $prepareCaptchaBank.mutate();
+      prepareCaptchaBank.mutate();
     }
     if (captchaBank)
       qc.invalidateQueries({
@@ -485,11 +536,13 @@
     if (!job?.lastErrorCode) return;
     error = "";
     const failure = syncJobFailure(job);
-    if (job.lastErrorCode === "MEGABANK_SMS_OTP_REQUIRED") {
-      const expiresAt =
-        Date.parse(job.lastRunAt ?? "") + MEGABANK_OTP_WINDOW_MS;
+    if (
+      job.lastErrorCode === "MEGABANK_SMS_OTP_REQUIRED" ||
+      job.lastErrorCode === "FUBON_OTP_REQUIRED"
+    ) {
+      const expiresAt = Date.parse(job.lastRunAt ?? "") + otpWindowMs;
       if (!(expiresAt > Date.now())) {
-        error = "兆豐簡訊驗證碼已逾時，請重新同步取得新的驗證碼。";
+        error = `${otpBankName}驗證碼已逾時，請重新同步取得新的驗證碼。`;
         return;
       }
       handleSyncFailure(failure, expiresAt);
@@ -497,7 +550,7 @@
     }
     handleSyncFailure(failure);
   }
-  const connectTdcc = createMutation({
+  const connectTdcc = createMutation(() => ({
     mutationFn: async () => {
       if (demoMode) throw new Error("Demo site 已停用連接器同步。");
       const config = buildConfig();
@@ -521,8 +574,8 @@
       if (handleTdccVerificationRequired(e)) return;
       error = e instanceof Error ? e.message : "集保連線失敗";
     },
-  });
-  const prepareCaptchaBank = createMutation({
+  }));
+  const prepareCaptchaBank = createMutation(() => ({
     mutationFn: () => {
       if (demoMode) throw new Error("Demo site 已停用連接器同步。");
       if (!captchaBank) throw new Error("此資料來源不支援圖形驗證。");
@@ -557,8 +610,8 @@
       bankCaptchaKind = data.captchaKind ?? "numeric";
     },
     onError: (e) => (error = e instanceof Error ? e.message : "取得驗證碼失敗"),
-  });
-  const verifyCaptchaBank = createMutation({
+  }));
+  const verifyCaptchaBank = createMutation(() => ({
     mutationFn: () => {
       if (demoMode) throw new Error("Demo site 已停用連接器同步。");
       if (connectorId === "nextbank") bankOperation = "sync";
@@ -587,35 +640,27 @@
       bankCaptcha = "";
       bankCaptchaImage = "";
       if (connectorId === "nextbank") bankOperation = "success";
-      qc.invalidateQueries({
-        queryKey: queryKeys.connectorSettings(connectorId),
-      });
-      qc.invalidateQueries({ queryKey: queryKeys.syncJobs });
-      qc.invalidateQueries({ queryKey: queryKeys.summary });
-      invalidateLatestSyncReport();
-      qc.invalidateQueries({ queryKey: queryKeys.bank });
-      qc.invalidateQueries({ queryKey: queryKeys.bills });
+      refreshAfterVerification();
     },
     onError: (e) => {
       if (needsNextbankCaptcha(connectorId, e)) {
-        $prepareCaptchaBank.mutate();
+        prepareCaptchaBank.mutate();
         qc.invalidateQueries({ queryKey: queryKeys.syncJobs });
         return;
       }
-      if (connectorId === "megabank" && isMegabankOtpRequired(e)) {
+      if (isBankOtpRequired(connectorId, e)) {
         enterMegabankOtp(
           e instanceof Error
             ? e.message
-            : "兆豐銀行已寄出簡訊驗證碼，請於三分鐘內輸入。",
+            : `${otpBankName}銀行已寄出驗證碼，請於時限內輸入。`,
         );
         qc.invalidateQueries({
           queryKey: queryKeys.connectorSettings(connectorId),
         });
         return;
       }
-      const failure = captchaBankFailure(e);
-      error = failure.message;
-      if (failure.sessionInvalidated || bankVerificationSubmitted) {
+      error = captchaBankFailureMessage(e);
+      if (bankVerificationSubmitted) {
         bankCaptcha = "";
         bankCaptchaImage = "";
         qc.invalidateQueries({
@@ -623,28 +668,25 @@
         });
       }
     },
-  });
-  const verifyMegabankOtp = createMutation({
+  }));
+  const verifyMegabankOtp = createMutation(() => ({
     mutationFn: () => {
       if (demoMode) throw new Error("Demo site 已停用連接器同步。");
       const trimmed = megabankOtp.trim();
-      if (!/^\d{4,8}$/.test(trimmed))
-        throw new Error("請輸入簡訊收到的 4-8 位數字驗證碼。");
-      return api.post(`/api/connectors/megabank/sync`, { otp: trimmed });
+      if (!otpPattern.test(trimmed))
+        throw new Error(
+          connectorId === "fubon"
+            ? "請輸入簡訊或 Email 收到的 6 位數字驗證碼。"
+            : "請輸入簡訊收到的 4-8 位數字驗證碼。",
+        );
+      return api.post(`/api/connectors/${connectorId}/sync`, { otp: trimmed });
     },
     onSuccess: () => {
       error = "";
       resetMegabankOtp();
       bankCaptcha = "";
       bankCaptchaImage = "";
-      qc.invalidateQueries({
-        queryKey: queryKeys.connectorSettings(connectorId),
-      });
-      qc.invalidateQueries({ queryKey: queryKeys.syncJobs });
-      qc.invalidateQueries({ queryKey: queryKeys.summary });
-      invalidateLatestSyncReport();
-      qc.invalidateQueries({ queryKey: queryKeys.bank });
-      qc.invalidateQueries({ queryKey: queryKeys.bills });
+      refreshAfterVerification();
     },
     onError: (e) => {
       if (megabankOtpFailure(e) === "retry") {
@@ -652,18 +694,17 @@
         error =
           e instanceof Error
             ? e.message
-            : "兆豐銀行簡訊驗證碼不正確，請重新輸入。";
+            : `${otpBankName}銀行驗證碼不正確，請重新輸入。`;
         return;
       }
-      const failure = captchaBankFailure(e);
       resetMegabankOtp();
-      error = failure.message;
+      error = captchaBankFailureMessage(e);
       qc.invalidateQueries({
         queryKey: queryKeys.connectorSettings(connectorId),
       });
     },
-  });
-  const verifyOtp = createMutation({
+  }));
+  const verifyOtp = createMutation(() => ({
     mutationFn: () => {
       if (demoMode) throw new Error("Demo site 已停用連接器同步。");
       if (!otp.trim()) throw new Error("請先輸入驗證碼。");
@@ -684,9 +725,9 @@
       }
       error = e instanceof Error ? e.message : "驗證失敗";
     },
-  });
+  }));
 
-  const requestCathayOtp = createMutation({
+  const requestCathayOtp = createMutation(() => ({
     mutationFn: (channel: "email" | "sms") => {
       if (demoMode) throw new Error("Demo site 已停用連接器同步。");
       cathayOtpChannel = channel;
@@ -702,9 +743,9 @@
       if (handleCathayVerificationRequired(e)) return;
       error = e instanceof Error ? e.message : "寄送驗證碼失敗";
     },
-  });
+  }));
 
-  const verifyCathayOtp = createMutation({
+  const verifyCathayOtp = createMutation(() => ({
     mutationFn: () => {
       if (demoMode) throw new Error("Demo site 已停用連接器同步。");
       if (!otp.trim()) throw new Error("請先輸入驗證碼。");
@@ -722,7 +763,7 @@
       }
       error = e instanceof Error ? e.message : "驗證失敗";
     },
-  });
+  }));
 
   function handleTdccVerificationRequired(errorValue: unknown) {
     if (!(errorValue instanceof ApiRequestError)) return false;
@@ -788,22 +829,15 @@
     cathayVerificationExpiresAt = null;
     cathayVerificationSecondsRemaining = null;
     cathayVerificationStep = "idle";
-    $requestCathayOtp.reset();
-    $verifyCathayOtp.reset();
+    requestCathayOtp.reset();
+    verifyCathayOtp.reset();
   }
 
   function finishCathayVerification() {
     error = "";
     resetCathayVerification();
     cathayVerificationStep = "complete";
-    qc.invalidateQueries({
-      queryKey: queryKeys.connectorSettings(connectorId),
-    });
-    qc.invalidateQueries({ queryKey: queryKeys.syncJobs });
-    qc.invalidateQueries({ queryKey: queryKeys.summary });
-    invalidateLatestSyncReport();
-    qc.invalidateQueries({ queryKey: queryKeys.bank });
-    qc.invalidateQueries({ queryKey: queryKeys.bills });
+    refreshAfterVerification();
   }
 
   function updateCathayVerificationCountdown() {
@@ -817,7 +851,7 @@
       : 0;
   }
 
-  function cathayCountdownLabel(seconds: number) {
+  function countdownLabel(seconds: number) {
     const minutes = Math.floor(seconds / 60);
     return `${minutes}:${String(seconds % 60).padStart(2, "0")}`;
   }
@@ -825,12 +859,12 @@
   function restartCathayVerification() {
     resetCathayVerification();
     error = "";
-    $sync.mutate("default");
+    sync.mutate("default");
   }
 
   function enterMegabankOtp(
     message: string,
-    expiresAt = Date.now() + MEGABANK_OTP_WINDOW_MS,
+    expiresAt = Date.now() + otpWindowMs,
   ) {
     error = "";
     bankCaptcha = "";
@@ -851,7 +885,7 @@
     megabankOtpMessage = "";
     megabankOtpExpiresAt = null;
     megabankOtpSecondsRemaining = 0;
-    $verifyMegabankOtp.reset();
+    verifyMegabankOtp.reset();
   }
 
   function updateMegabankOtpCountdown() {
@@ -861,7 +895,7 @@
       Math.ceil((megabankOtpExpiresAt - Date.now()) / 1_000),
     );
     if (megabankOtpSecondsRemaining <= 0) {
-      error = "兆豐簡訊驗證碼已逾時，請重新取得驗證碼。";
+      error = `${otpBankName}驗證碼已逾時，請重新同步。`;
       resetMegabankOtp();
     }
   }
@@ -871,7 +905,7 @@
     error = "";
     otp = "";
     if (loginVerified) tdccSetupStep = "complete";
-    $sync.reset();
+    sync.reset();
     for (const field of fields) values[field.key] = "";
     qc.invalidateQueries({
       queryKey: queryKeys.connectorSettings(connectorId),
@@ -882,32 +916,99 @@
     qc.invalidateQueries({ queryKey: queryKeys.investments });
     qc.invalidateQueries({ queryKey: queryKeys.investmentTransactions });
     qc.invalidateQueries({ queryKey: queryKeys.bank });
-    showTdccSyncQueued();
-    startTdccSyncPolling();
+    showDurableSyncQueued();
+    startDurableSyncPolling();
   }
 
   function buildConfig() {
-    const entries: Array<[string, string]> = [];
-    for (const field of fields) {
-      const raw = values[field.key];
-      if (raw === undefined || raw === "") continue;
-      entries.push([field.key, raw]);
+    return buildCredentialConfig(fields, values);
+  }
+  const sinotradeHasDraft = $derived(
+    connectorId === "sinotrade" &&
+      fields.some((field) => Boolean(values[field.key])),
+  );
+  const sinotradeConnectionReady = $derived(
+    settings.data?.sinotradePlatforms
+      ? settings.data.sinotradePlatforms.newweb &&
+          settings.data.sinotradePlatforms.savings
+      : Boolean(settings.data?.sessionAvailable),
+  );
+  // 首次連線完成前，同步狀態與自動同步開關只會干擾驗證流程，先收起。
+  const sinotradeSetup = $derived(
+    connectorId === "sinotrade" &&
+      !sinotradeConnectionReady &&
+      !job?.lastSuccessAt &&
+      !job?.running,
+  );
+  async function startSinotradeSync() {
+    if (
+      demoMode ||
+      sinotradeStartBusy ||
+      sinotradeVerificationBusy ||
+      syncBusy ||
+      sync.isPending ||
+      save.isPending ||
+      settings.data?.verificationPending
+    )
+      return;
+    error = "";
+    const config = buildConfig();
+    if (
+      !settings.data?.credentialsComplete &&
+      (!String(config.userId ?? "").trim() ||
+        !String(config.password ?? "").length)
+    ) {
+      error = "請輸入身分證字號與證券網路密碼，再按「連線並同步」。";
+      return;
     }
-    return Object.fromEntries(entries);
+    sinotradeStartBusy = true;
+    try {
+      const hasDraft = Object.keys(config).length > 0;
+      if (hasDraft) {
+        await save.mutateAsync(config);
+        const result = await settings.refetch();
+        if (result.isError) throw result.error;
+        await tick();
+      }
+      if (destroyed) return;
+      if (!settings.data?.credentialsComplete)
+        throw new Error("登入憑證尚未完整儲存，請確認後再試。");
+      if (!hasDraft && sinotradeConnectionReady) {
+        sync.mutate("default");
+        return;
+      }
+      if (!sinotradeConnection)
+        throw new Error("連線驗證尚未就緒，請稍後再試。");
+      sinotradeSyncAfterConnect = true;
+      if (!(await sinotradeConnection.connect()))
+        sinotradeSyncAfterConnect = false;
+    } catch (failure) {
+      sinotradeSyncAfterConnect = false;
+      error =
+        failure instanceof Error ? failure.message : "連線未完成，請稍後再試。";
+    } finally {
+      sinotradeStartBusy = false;
+    }
   }
-  function showEinvoiceSyncQueued() {
-    einvoiceSyncQueued = true;
-    clearTimeout(einvoiceSyncQueuedTimer);
-    einvoiceSyncQueuedTimer = setTimeout(() => {
-      einvoiceSyncQueued = false;
-    }, 5_000);
+  function syncAfterSinotradeConnection() {
+    if (!sinotradeSyncAfterConnect || destroyed) return;
+    sinotradeSyncAfterConnect = false;
+    sync.mutate("default");
   }
-
-  function showTdccSyncQueued() {
-    tdccSyncQueued = true;
-    clearTimeout(tdccSyncQueuedTimer);
-    tdccSyncQueuedTimer = setTimeout(() => {
-      tdccSyncQueued = false;
+  const sinotradeCredentialLocked = $derived(
+    connectorId === "sinotrade" &&
+      (demoMode ||
+        sinotradeStartBusy ||
+        sinotradeVerificationBusy ||
+        syncBusy ||
+        sync.isPending ||
+        save.isPending),
+  );
+  function showDurableSyncQueued() {
+    durableSyncQueued = true;
+    clearTimeout(durableSyncQueuedTimer);
+    durableSyncQueuedTimer = setTimeout(() => {
+      durableSyncQueued = false;
     }, 5_000);
   }
   function refreshAfterManualSync() {
@@ -989,95 +1090,99 @@
       document.visibilityState === "visible" ? 3_000 : 10_000,
     );
   }
-  function startEinvoiceSyncPolling() {
-    einvoiceSyncPolling = "awaiting-active";
-    einvoiceSyncPreviousLastRunAt = job?.lastRunAt ?? null;
-    clearTimeout(einvoiceSyncPollingTimer);
-    void pollEinvoiceSyncJob();
+  function startDurableSyncPolling() {
+    durableSyncPolling = "awaiting-active";
+    durableSyncPreviousLastRunAt = job?.lastRunAt ?? null;
+    clearTimeout(durableSyncPollingTimer);
+    void pollDurableSyncJob();
   }
-  function stopEinvoiceSyncPolling() {
-    einvoiceSyncPolling = null;
-    clearTimeout(einvoiceSyncPollingTimer);
-    einvoiceSyncPollingTimer = undefined;
+  function stopDurableSyncPolling() {
+    durableSyncPolling = null;
+    clearTimeout(durableSyncPollingTimer);
+    durableSyncPollingTimer = undefined;
   }
-  async function pollEinvoiceSyncJob() {
+  async function pollDurableSyncJob() {
     const syncJobs = await qc
       .fetchQuery({ ...syncJobsQuery(() => api), staleTime: 0 })
       .catch(() => undefined);
-    if (!einvoiceSyncPolling || destroyed) return;
-    const einvoiceJob = syncJobs?.find(
+    if (!durableSyncPolling || destroyed) return;
+    const runJob = syncJobs?.find(
       (syncJob) =>
-        syncJob.connectorId === "einvoice" && syncJob.scope === "all",
+        syncJob.connectorId === connectorId && syncJob.scope === "all",
     );
-    if (einvoiceJob?.running) {
-      einvoiceSyncPolling = "active";
+    if (runJob?.running) {
+      durableSyncPolling = "active";
     } else if (
-      einvoiceSyncPolling === "active" ||
-      einvoiceJob?.lastRunAt !== einvoiceSyncPreviousLastRunAt
+      runJob &&
+      (durableSyncPolling === "active" ||
+        runJob.lastRunAt !== durableSyncPreviousLastRunAt)
     ) {
-      const completedSuccessfully = einvoiceJob?.lastStatus === "success";
-      stopEinvoiceSyncPolling();
-      if (completedSuccessfully) {
-        invalidateLatestSyncReport();
-        qc.invalidateQueries({ queryKey: queryKeys.summary });
-        qc.invalidateQueries({ queryKey: queryKeys.invoices });
-      }
-      return;
-    }
-    einvoiceSyncPollingTimer = setTimeout(() => {
-      void pollEinvoiceSyncJob();
-    }, 2_000);
-  }
-  function startTdccSyncPolling() {
-    tdccSyncPolling = "awaiting-active";
-    tdccSyncPreviousLastRunAt = job?.lastRunAt ?? null;
-    clearTimeout(tdccSyncPollingTimer);
-    void pollTdccSyncJob();
-  }
-  function stopTdccSyncPolling() {
-    tdccSyncPolling = null;
-    clearTimeout(tdccSyncPollingTimer);
-    tdccSyncPollingTimer = undefined;
-  }
-  async function pollTdccSyncJob() {
-    const syncJobs = await qc
-      .fetchQuery({ ...syncJobsQuery(() => api), staleTime: 0 })
-      .catch(() => undefined);
-    if (!tdccSyncPolling || destroyed) return;
-    const tdccJob = syncJobs?.find(
-      (syncJob) => syncJob.connectorId === "tdcc" && syncJob.scope === "all",
-    );
-    if (tdccJob?.running) {
-      tdccSyncPolling = "active";
-    } else if (
-      tdccJob &&
-      (tdccSyncPolling === "active" ||
-        tdccJob.lastRunAt !== tdccSyncPreviousLastRunAt)
-    ) {
-      const status = tdccJob?.lastStatus;
-      stopTdccSyncPolling();
+      const status = runJob.lastStatus;
+      stopDurableSyncPolling();
       if (status === "success") {
-        tdccSetupStep = "complete";
         invalidateLatestSyncReport();
         qc.invalidateQueries({ queryKey: queryKeys.summary });
+      }
+      if (connectorId === "einvoice") {
+        if (status === "success")
+          qc.invalidateQueries({ queryKey: queryKeys.invoices });
+      } else if (status === "success") {
+        tdccSetupStep = "complete";
         qc.invalidateQueries({ queryKey: queryKeys.connectorSettings("tdcc") });
         qc.invalidateQueries({ queryKey: queryKeys.investments });
         qc.invalidateQueries({ queryKey: queryKeys.investmentTransactions });
         qc.invalidateQueries({ queryKey: queryKeys.bank });
       } else if (status === "failed" || status === "needs_user_action") {
-        const failure = syncJobFailure(tdccJob, "集保同步失敗，請重新驗證。");
+        const failure = syncJobFailure(runJob, "集保同步失敗，請重新驗證。");
         if (!handleTdccVerificationRequired(failure)) error = failure.message;
       }
       return;
     }
-    tdccSyncPollingTimer = setTimeout(() => {
-      void pollTdccSyncJob();
+    durableSyncPollingTimer = setTimeout(() => {
+      void pollDurableSyncJob();
     }, 2_000);
+  }
+  /** 驗證碼或 OTP 驗證後接續同步完成。 */
+  function refreshAfterVerification() {
+    qc.invalidateQueries({
+      queryKey: queryKeys.connectorSettings(connectorId),
+    });
+    qc.invalidateQueries({ queryKey: queryKeys.syncJobs });
+    qc.invalidateQueries({ queryKey: queryKeys.summary });
+    invalidateLatestSyncReport();
+    qc.invalidateQueries({ queryKey: queryKeys.bank });
+    qc.invalidateQueries({ queryKey: queryKeys.bills });
   }
   function invalidateLatestSyncReport() {
     qc.invalidateQueries({ queryKey: queryKeys.latestSyncReport });
   }
 </script>
+
+{#snippet verificationHeader(
+  channel: "email" | "sms",
+  title: string,
+  description: string,
+  secondsRemaining: number | null,
+)}
+  <div class="flex items-start gap-3 border-b border-steel/15 px-4 py-3">
+    <span
+      class="grid size-9 shrink-0 place-items-center rounded-full bg-steel/10 text-steel"
+    >
+      {#if channel === "sms"}<Smartphone class="size-4.5" />{:else}<Mail
+          class="size-4.5"
+        />{/if}
+    </span>
+    <div>
+      <p class="text-sm font-semibold text-ink">{title}</p>
+      <p class="mt-0.5 text-sm leading-relaxed text-ink/60">{description}</p>
+      {#if secondsRemaining !== null}
+        <p class="mt-1 text-xs font-semibold text-steel" aria-live="polite">
+          請於 {countdownLabel(secondsRemaining)} 內完成驗證
+        </p>
+      {/if}
+    </div>
+  </div>
+{/snippet}
 
 <Card
   as="article"
@@ -1093,13 +1198,15 @@
       <p class="text-sm text-ink/65">
         {connectorId === "tdcc" && tdccConnectionReady
           ? "連線已完成；登入狀態會安全保存並供後續同步使用。"
-          : connectorId === "tdcc" &&
-              $settings.data?.configured &&
-              !tdccCredentialsComplete
-            ? "舊設定缺少完整的登入資料，請重新輸入身分證字號與 App 密碼。"
-            : $settings.data?.configured
-              ? `已設定於 ${formatDateTime($settings.data.updatedAt)}。機密資料不會在此顯示；重新填寫欄位即可覆寫。`
-              : "尚未設定"}
+          : connectorId === "sinotrade" && sinotradeConnectionReady
+            ? "連線已完成；台股、美股與豐存股的登入狀態會安全保存並供後續同步使用。"
+            : connectorId === "tdcc" &&
+                settings.data?.configured &&
+                !tdccCredentialsComplete
+              ? "舊設定缺少完整的登入資料，請重新輸入身分證字號與 App 密碼。"
+              : settings.data?.configured
+                ? `已設定於 ${formatDateTime(settings.data.updatedAt)}。機密資料不會在此顯示；重新填寫欄位即可覆寫。`
+                : "尚未設定"}
       </p>
     </div>
     <div class="flex flex-wrap gap-2">
@@ -1108,18 +1215,18 @@
           size="sm"
           disabled={demoMode ||
             syncBusy ||
-            $sync.isPending ||
-            $verifyOtp.isPending ||
-            tdccSyncPolling !== null}
-          onclick={() => $sync.mutate("default")}
+            sync.isPending ||
+            verifyOtp.isPending ||
+            durableSyncPolling !== null}
+          onclick={() => sync.mutate("default")}
           ><RefreshCw
-            class={$sync.isPending ? "size-4 animate-spin" : "size-4"}
-          />{$sync.isPending
+            class={sync.isPending ? "size-4 animate-spin" : "size-4"}
+          />{sync.isPending
             ? "同步中…"
-            : tdccSyncQueued
+            : durableSyncQueued
               ? "已排入同步"
               : (syncBusyLabel ??
-                (tdccSyncPolling ? "同步中…" : "同步"))}</Button
+                (durableSyncPolling ? "同步中…" : "同步"))}</Button
         >
       {:else if connectorId === "tdcc"}
         <span
@@ -1137,14 +1244,14 @@
             size="sm"
             disabled={demoMode ||
               syncBusy ||
-              $sync.isPending ||
-              $verifyCaptchaBank.isPending ||
+              sync.isPending ||
+              verifyCaptchaBank.isPending ||
               megabankOtpActive}
             onclick={() => {
               error = "";
-              $sync.mutate("default");
+              sync.mutate("default");
             }}
-            ><RefreshCw class="size-4" />{$sync.isPending
+            ><RefreshCw class="size-4" />{sync.isPending
               ? "同步中…"
               : (syncBusyLabel ?? "同步")}</Button
           >
@@ -1153,14 +1260,14 @@
             variant="outline"
             disabled={demoMode ||
               syncBusy ||
-              $prepareCaptchaBank.isPending ||
-              $verifyCaptchaBank.isPending ||
+              prepareCaptchaBank.isPending ||
+              verifyCaptchaBank.isPending ||
               megabankOtpActive}
             onclick={() => {
               error = "";
-              $prepareCaptchaBank.mutate();
+              prepareCaptchaBank.mutate();
             }}
-            ><KeyRound class="size-4" />{$prepareCaptchaBank.isPending
+            ><KeyRound class="size-4" />{prepareCaptchaBank.isPending
               ? "取得中…"
               : "人工重新驗證"}</Button
           >
@@ -1169,17 +1276,17 @@
             size="sm"
             disabled={demoMode ||
               syncBusy ||
-              $sync.isPending ||
-              $prepareCaptchaBank.isPending ||
-              $verifyCaptchaBank.isPending ||
+              sync.isPending ||
+              prepareCaptchaBank.isPending ||
+              verifyCaptchaBank.isPending ||
               megabankOtpActive}
             onclick={() => {
               error = "";
-              $sync.mutate("default");
+              sync.mutate("default");
             }}
             ><RefreshCw
-              class={$sync.isPending ? "size-4 animate-spin" : "size-4"}
-            />{$sync.isPending
+              class={sync.isPending ? "size-4 animate-spin" : "size-4"}
+            />{sync.isPending
               ? "送出中…"
               : (syncBusyLabel ?? "自動驗證並同步")}</Button
           >
@@ -1188,29 +1295,56 @@
             variant="outline"
             disabled={demoMode ||
               syncBusy ||
-              $sync.isPending ||
-              $prepareCaptchaBank.isPending ||
-              $verifyCaptchaBank.isPending ||
+              sync.isPending ||
+              prepareCaptchaBank.isPending ||
+              verifyCaptchaBank.isPending ||
               megabankOtpActive}
             onclick={() => {
               error = "";
-              $prepareCaptchaBank.mutate();
+              prepareCaptchaBank.mutate();
             }}
-            ><KeyRound class="size-4" />{$prepareCaptchaBank.isPending
+            ><KeyRound class="size-4" />{prepareCaptchaBank.isPending
               ? "取得中…"
               : "人工輸入驗證碼"}</Button
           >
         {/if}
+      {:else if connectorId === "sinotrade"}
+        <Button
+          size="sm"
+          disabled={demoMode ||
+            settings.isPending ||
+            sinotradeStartBusy ||
+            sinotradeVerificationBusy ||
+            syncBusy ||
+            sync.isPending ||
+            save.isPending ||
+            Boolean(settings.data?.verificationPending)}
+          onclick={() => void startSinotradeSync()}
+        >
+          <RefreshCw
+            class={sync.isPending ? "size-4 animate-spin" : "size-4"}
+          />
+          {save.isPending
+            ? "儲存中…"
+            : sinotradeStartBusy
+              ? "連線中…"
+              : sync.isPending
+                ? "同步中…"
+                : (syncBusyLabel ??
+                  (sinotradeConnectionReady && !sinotradeHasDraft
+                    ? "同步"
+                    : "連線並同步"))}
+        </Button>
       {:else}
         <Button
           size="sm"
           disabled={demoMode ||
             syncBusy ||
-            $sync.isPending ||
+            sync.isPending ||
             (connectorId === "ctbc" &&
               (ctbcVerificationBusy ||
-                Boolean($settings.data?.verificationExpiresAt))) ||
-            (connectorId === "einvoice" && einvoiceSyncPolling !== null) ||
+                Boolean(settings.data?.verificationExpiresAt))) ||
+            (connectorId === "einvoice" && durableSyncPolling !== null) ||
             (connectorId === "cathaybk" &&
               !cathayVerificationExpired &&
               (cathayVerificationStep === "choose" ||
@@ -1220,16 +1354,16 @@
             error = "";
             interruptedSync = null;
             stopInterruptedSyncPolling();
-            $sync.mutate("default");
+            sync.mutate("default");
           }}
           ><RefreshCw
-            class={$sync.isPending ? "size-4 animate-spin" : "size-4"}
-          />{$sync.isPending
+            class={sync.isPending ? "size-4 animate-spin" : "size-4"}
+          />{sync.isPending
             ? "同步中…"
-            : connectorId === "einvoice" && einvoiceSyncQueued
+            : connectorId === "einvoice" && durableSyncQueued
               ? "已排入同步"
               : (syncBusyLabel ??
-                (connectorId === "einvoice" && einvoiceSyncPolling
+                (connectorId === "einvoice" && durableSyncPolling
                   ? "同步中…"
                   : "同步"))}</Button
         >
@@ -1241,14 +1375,50 @@
     >
       Demo site 已停用同步；你仍可查看示範資料與介面互動。
     </p>{/if}
+  {#if connectorId === "sinotrade"}
+    {#key sinotradeCredentialsVersion}
+      <SinotradeConnection
+        bind:this={sinotradeConnection}
+        {api}
+        configured={settings.data?.configured ?? false}
+        credentialsComplete={settings.data?.credentialsComplete ?? false}
+        sessionAvailable={settings.data?.sessionAvailable ?? false}
+        verificationPending={settings.data?.verificationPending ?? false}
+        sinotradePlatforms={settings.data?.sinotradePlatforms}
+        synced={Boolean(job?.lastSuccessAt)}
+        syncing={syncBusy || sync.isPending}
+        {demoMode}
+        disabled={syncBusy || sync.isPending || save.isPending}
+        bind:busy={sinotradeVerificationBusy}
+        onConnected={syncAfterSinotradeConnection}
+        onCancelled={() => {
+          sinotradeSyncAfterConnect = false;
+        }}
+        onChanged={async () => {
+          await Promise.all([
+            qc.refetchQueries({
+              queryKey: queryKeys.connectorSettings(connectorId),
+            }),
+            qc.refetchQueries({ queryKey: queryKeys.syncJobs }),
+          ]);
+        }}
+      />
+    {/key}
+    {#if sinotradeSetup && error}<p
+        role="alert"
+        class="mt-3 rounded-lg border border-coral/20 bg-coral/[0.06] px-3 py-2 text-sm font-medium text-coral"
+      >
+        {error}
+      </p>{/if}
+  {/if}
   {#if connectorId === "ctbc"}
-    {#key $settings.data?.updatedAt}
+    {#key settings.data?.updatedAt}
       <CtbcVerification
         {api}
-        pending={$settings.data?.verificationPending}
-        channel={$settings.data?.verificationChannel}
-        expiresAt={$settings.data?.verificationExpiresAt}
-        disabled={demoMode || syncBusy || $sync.isPending || $save.isPending}
+        pending={settings.data?.verificationPending}
+        channel={settings.data?.verificationChannel}
+        expiresAt={settings.data?.verificationExpiresAt}
+        disabled={demoMode || syncBusy || sync.isPending || save.isPending}
         bind:busy={ctbcVerificationBusy}
         onSuccess={() => {
           error = "";
@@ -1256,6 +1426,15 @@
         }}
       />
     {/key}
+    {#if settings.data?.passwordChangeRecommended}
+      <p
+        role="status"
+        class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800"
+      >
+        中國信託建議變更網路密碼，目前同步照常進行。可在官方 App
+        用網銀密碼登入後變更，再回來更新這裡的密碼。
+      </p>
+    {/if}
   {/if}
   {#if connectorId === "tdcc"}
     <ConnectionProgress
@@ -1276,17 +1455,17 @@
         aria-live="polite"
         class="mt-3 rounded-xl border border-border bg-muted/40 p-4"
       >
-        {#if !$settings.data?.credentialsComplete}
+        {#if !settings.data?.credentialsComplete}
           <p class="font-semibold">先儲存帳密</p>
           <p class="mt-1 text-sm text-muted-foreground">
             請填寫下方連線憑證並儲存，再按「同步帳戶」。
           </p>
-        {:else if $prepareCaptchaBank.isPending}
+        {:else if prepareCaptchaBank.isPending}
           <p role="status" class="font-semibold">正在取得驗證碼圖片…</p>
           <p class="mt-1 text-sm">
             取得後會在下方顯示圖片與輸入欄，請勿重複點擊。
           </p>
-        {:else if $sync.isPending || $verifyCaptchaBank.isPending || syncBusy}
+        {:else if sync.isPending || verifyCaptchaBank.isPending || syncBusy}
           <p role="status" class="font-semibold">正在登入並查詢帳戶…</p>
           <p class="mt-1 text-sm">尚未完成同步，請勿重複提交。</p>
         {:else if error}
@@ -1328,23 +1507,23 @@
             <Button
               size="sm"
               disabled={demoMode ||
-                !$settings.data?.credentialsComplete ||
+                !settings.data?.credentialsComplete ||
                 syncBusy ||
-                $save.isPending ||
-                $sync.isPending ||
-                $prepareCaptchaBank.isPending ||
-                $verifyCaptchaBank.isPending}
+                save.isPending ||
+                sync.isPending ||
+                prepareCaptchaBank.isPending ||
+                verifyCaptchaBank.isPending}
               onclick={() => {
                 error = "";
-                $sync.mutate("default");
+                sync.mutate("default");
               }}
             >
               <RefreshCw
-                class={$sync.isPending || $verifyCaptchaBank.isPending
+                class={sync.isPending || verifyCaptchaBank.isPending
                   ? "size-4 animate-spin"
                   : "size-4"}
               />
-              {$sync.isPending || $verifyCaptchaBank.isPending
+              {sync.isPending || verifyCaptchaBank.isPending
                 ? "同步中…"
                 : (syncBusyLabel ?? "同步帳戶")}
             </Button>
@@ -1352,15 +1531,15 @@
               size="sm"
               variant="outline"
               disabled={demoMode ||
-                !$settings.data?.credentialsComplete ||
+                !settings.data?.credentialsComplete ||
                 syncBusy ||
-                $save.isPending ||
-                $sync.isPending ||
-                $prepareCaptchaBank.isPending ||
-                $verifyCaptchaBank.isPending}
-              onclick={() => $prepareCaptchaBank.mutate()}
+                save.isPending ||
+                sync.isPending ||
+                prepareCaptchaBank.isPending ||
+                verifyCaptchaBank.isPending}
+              onclick={() => prepareCaptchaBank.mutate()}
             >
-              <KeyRound class="size-4" />{$prepareCaptchaBank.isPending
+              <KeyRound class="size-4" />{prepareCaptchaBank.isPending
                 ? "取得驗證碼中…"
                 : bankOperation === "captcha"
                   ? "重新取得驗證碼"
@@ -1368,72 +1547,54 @@
             </Button>
           </div>
         {/if}
-        <p class="mt-3 border-t border-border pt-3 text-sm">
-          最近同步結果：{bankOperation === "success"
-            ? "成功"
-            : bankOperation === "sync" && error
-              ? "失敗"
-              : job?.lastStatus === "success"
-                ? "成功"
-                : job?.lastStatus === "failed"
-                  ? "失敗"
-                  : job?.lastStatus === "needs_user_action"
-                    ? "未完成，需要驗證"
-                    : "尚未同步"}
-        </p>
-        {#if job?.lastRunAt}<p class="mt-1 text-sm text-muted-foreground">
-            最近嘗試：{formatDateTime(job.lastRunAt)}
-          </p>{/if}
-        <p class="mt-1 text-sm text-muted-foreground">
-          最近成功更新：{job?.lastSuccessAt
-            ? formatDateTime(job.lastSuccessAt)
-            : "尚無成功紀錄"}
-        </p>
-        {#if !error && bankOperation === "idle" && job?.lastStatus !== "success" && job?.lastError}<p
-            class="mt-1 text-sm text-coral"
+        {#if !hideUnconfiguredSyncStatus}<p
+            class="mt-3 border-t border-border pt-3 text-sm"
           >
-            最近失敗原因：{job.lastError.includes("transport")
-              ? "無法連線到銀行，請稍後再試。"
-              : job.lastError}
-          </p>{/if}
+            最近同步結果：{bankOperation === "success"
+              ? "成功"
+              : bankOperation === "sync" && error
+                ? "失敗"
+                : job?.lastStatus === "success"
+                  ? "成功"
+                  : job?.lastStatus === "failed"
+                    ? "失敗"
+                    : job?.lastStatus === "needs_user_action"
+                      ? "未完成，需要驗證"
+                      : "尚未同步"}
+          </p>
+          {#if job?.lastRunAt}<p class="mt-1 text-sm text-muted-foreground">
+              最近嘗試：{formatDateTime(job.lastRunAt)}
+            </p>{/if}
+          <p class="mt-1 text-sm text-muted-foreground">
+            最近成功更新：{job?.lastSuccessAt
+              ? formatDateTime(job.lastSuccessAt)
+              : "尚無成功紀錄"}
+          </p>
+          {#if !error && bankOperation === "idle" && job?.lastStatus !== "success" && job?.lastError}<p
+              class="mt-1 text-sm text-coral"
+            >
+              最近失敗原因：{job.lastError.includes("transport")
+                ? "無法連線到銀行，請稍後再試。"
+                : job.lastError}
+            </p>{/if}{/if}
       </section>
     {/if}
     <CaptchaBankConnectionHelp
-      bankName={connectorId === "nextbank"
-        ? "將來"
-        : connectorId === "taishin"
-          ? "台新"
-          : connectorId === "obank"
-            ? "王道"
-            : connectorId === "hncb"
-              ? "華南"
-              : connectorId === "firstbank"
-                ? "第一銀行"
-                : connectorId === "kgibank"
-                  ? "凱基"
-                  : connectorId === "megabank"
-                    ? "兆豐"
-                    : connectorId === "rakuten"
-                      ? "樂天"
-                      : connectorId === "hsbc"
-                        ? "匯豐"
-                        : connectorId === "richart"
-                          ? "Richart"
-                          : "永豐"}
+      {connectorId}
       bind:captcha={bankCaptcha}
       captchaImage={bankCaptchaImage}
       digitCount={bankCaptchaDigitCount}
       minDigitCount={bankCaptchaMinDigitCount}
       captchaKind={bankCaptchaKind}
-      preparing={$prepareCaptchaBank.isPending}
-      verifying={$verifyCaptchaBank.isPending}
-      syncing={$sync.isPending}
+      preparing={prepareCaptchaBank.isPending}
+      verifying={verifyCaptchaBank.isPending}
+      syncing={sync.isPending}
       expiresIn={connectorId === "nextbank" ? bankCaptchaSeconds : undefined}
       onVerify={() => {
         error = "";
-        $verifyCaptchaBank.mutate();
+        verifyCaptchaBank.mutate();
       }}
-      onRefresh={() => $prepareCaptchaBank.mutate()}
+      onRefresh={() => prepareCaptchaBank.mutate()}
     />
   {/if}
   {#if pendingUserAction}
@@ -1448,14 +1609,14 @@
       <Button
         size="sm"
         disabled={demoMode ||
-          $prepareCaptchaBank.isPending ||
-          $verifyCaptchaBank.isPending}
+          prepareCaptchaBank.isPending ||
+          verifyCaptchaBank.isPending}
         onclick={resumePendingUserAction}>處理</Button
       >
     </div>
   {/if}
   <div
-    class={`mt-3 rounded-xl border border-ink/10 bg-paper p-3 text-sm ${(connectorId === "tdcc" && !tdccConnectionReady && !job?.running) || (connectorId === "cathaybk" && !cathayConnectionReady && cathayVerificationStep !== "complete") ? "hidden" : ""}`}
+    class={`mt-3 rounded-xl border border-ink/10 bg-paper p-3 text-sm ${hideUnconfiguredSyncStatus || (connectorId === "tdcc" && !tdccConnectionReady && !job?.running) || (connectorId === "cathaybk" && !cathayConnectionReady && cathayVerificationStep !== "complete") || sinotradeSetup ? "hidden" : ""}`}
   >
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div>
@@ -1488,18 +1649,18 @@
       {#if job}<Button
           size="sm"
           variant="outline"
-          disabled={demoMode || $updateJob.isPending}
-          onclick={() => $updateJob.mutate({ enabled: !job.enabled })}
+          disabled={demoMode || updateJob.isPending}
+          onclick={() => updateJob.mutate({ enabled: !job.enabled })}
           >{job.enabled ? "關閉自動同步" : "開啟自動同步"}</Button
         >{/if}
     </div>
-    {#if job?.phase === "stalled" && (connectorId === "einvoice" || connectorId === "tdcc")}
+    {#if job?.phase === "stalled" && durableRunSource}
       <Button
         size="sm"
         variant="outline"
-        disabled={demoMode || $sync.isPending}
+        disabled={demoMode || sync.isPending}
         onclick={() =>
-          $sync.mutate(
+          sync.mutate(
             connectorId === "tdcc" &&
               (job.lockScope === "bank" ||
                 job.lockScope === "investments" ||
@@ -1529,9 +1690,9 @@
           排程方式
           <Select
             value={job.scheduleMode ?? "custom"}
-            disabled={demoMode || $updateJob.isPending}
+            disabled={demoMode || updateJob.isPending}
             onchange={(event: Event) =>
-              $updateJob.mutate({
+              updateJob.mutate({
                 scheduleMode: (event.currentTarget as HTMLSelectElement).value,
               })}
           >
@@ -1545,17 +1706,15 @@
             class="flex items-center rounded-lg border border-moss/15 bg-moss/5 px-3 py-2 text-sm text-moss md:col-span-3"
           >
             <span class="font-semibold">跟隨預設：</span>
-            {#if $defaultSchedule.data}
-              {#if $defaultSchedule.data.intervalMinutes === 10080}
-                {formatScheduleWeekdays(
-                  $defaultSchedule.data.preferredWeekdays,
-                )}
-                {$defaultSchedule.data.preferredTime} 起
+            {#if defaultSchedule.data}
+              {#if defaultSchedule.data.intervalMinutes === 10080}
+                {formatScheduleWeekdays(defaultSchedule.data.preferredWeekdays)}
+                {defaultSchedule.data.preferredTime} 起
               {:else}
                 {syncIntervalLabel(
-                  $defaultSchedule.data.intervalMinutes,
-                )}{#if $defaultSchedule.data.intervalMinutes >= 1440}
-                  {$defaultSchedule.data.preferredTime} 起{/if}
+                  defaultSchedule.data.intervalMinutes,
+                )}{#if defaultSchedule.data.intervalMinutes >= 1440}
+                  {defaultSchedule.data.preferredTime} 起{/if}
               {/if}
             {:else}
               讀取中…
@@ -1566,9 +1725,9 @@
             同步頻率
             <Select
               value={job.intervalMinutes}
-              disabled={demoMode || $updateJob.isPending}
+              disabled={demoMode || updateJob.isPending}
               onchange={(event: Event) =>
-                $updateJob.mutate({
+                updateJob.mutate({
                   intervalMinutes: Number(
                     (event.currentTarget as HTMLSelectElement).value,
                   ),
@@ -1583,9 +1742,9 @@
             <WeekdayPicker
               class="md:col-span-4"
               value={job.preferredWeekdays}
-              disabled={demoMode || $updateJob.isPending}
+              disabled={demoMode || updateJob.isPending}
               onchange={(preferredWeekdays) =>
-                $updateJob.mutate({ preferredWeekdays })}
+                updateJob.mutate({ preferredWeekdays })}
             />
           {/if}
           {#if job.intervalMinutes >= 1440}
@@ -1594,7 +1753,7 @@
               <TimePicker
                 value={job.preferredTime}
                 onchange={(preferredTime) =>
-                  !demoMode && $updateJob.mutate({ preferredTime })}
+                  !demoMode && updateJob.mutate({ preferredTime })}
               />
             </label>
           {:else}
@@ -1607,7 +1766,7 @@
         {/if}
       </div>
     {/if}
-    {#if connectorId !== "nextbank" && (error || ((job?.lastStatus === "failed" || job?.lastStatus === "needs_user_action") && !bankCaptchaImage))}<p
+    {#if connectorId !== "nextbank" && !sinotradeSetup && (error || ((job?.lastStatus === "failed" || job?.lastStatus === "needs_user_action") && !bankCaptchaImage))}<p
         class="mt-2 text-sm text-coral"
       >
         {error
@@ -1625,149 +1784,171 @@
           : "仍無法確認同步結果，請稍後重新整理頁面查看。"}
       </p>{/if}
   </div>
-  <section class="mt-4 overflow-hidden rounded-xl border border-border">
-    <div
-      class="flex flex-wrap items-start justify-between gap-2 border-b border-border bg-muted/45 px-4 py-3"
-    >
-      <div>
-        <h3 class="text-sm font-semibold">
-          {connectorId === "tdcc" ? "集保 App 身分驗證" : "連線憑證"}
-        </h3>
-        <p class="mt-0.5 text-sm text-muted-foreground">
-          {connectorId === "tdcc"
-            ? "請使用集保 e 存摺 App 的登入資料；不是券商網路下單密碼。"
-            : "已儲存的機密欄位不會顯示內容；留白會維持原值。"}
-        </p>
-      </div>
-      {#if $save.isSuccess}<span
-          class="rounded-full bg-moss/10 px-2.5 py-1 text-sm font-semibold text-moss"
-          >已安全儲存</span
-        >{/if}
-    </div>
-    <form autocomplete="off" onsubmit={(event) => event.preventDefault()}>
-      <div class="grid gap-3 p-4">
-        {#each fields as field (field.key)}
-          {@const storedCredential = Boolean(
-            $settings.data?.configured &&
-            (connectorId !== "tdcc" || tdccCredentialsComplete),
-          )}
-          {@const hasReplacement = Boolean(String(values[field.key] ?? ""))}
-          <label class="grid gap-1.5 text-sm font-medium">
-            <span class="flex flex-wrap items-center gap-2">
-              <span>{field.label}</span>
-              {#if storedCredential}
-                <span
-                  class={`rounded-full px-2 py-0.5 text-sm font-semibold ${hasReplacement ? "bg-steel/10 text-steel" : "bg-moss/10 text-moss"}`}
-                >
-                  {hasReplacement ? "將更新" : "已儲存"}
-                </span>
-              {/if}
-            </span>
-            <Input
-              class={storedCredential && !hasReplacement
-                ? "bg-moss/[0.035] placeholder:text-ink/55"
-                : ""}
-              type={field.type}
-              name={`tfh-${connectorId}-${field.key}`}
-              autocomplete={field.type === "password" ? "new-password" : "off"}
-              autocapitalize="none"
-              spellcheck={false}
-              readonly={!focusedCredentialKeys[field.key]}
-              data-1p-ignore
-              data-lpignore="true"
-              data-form-type="other"
-              placeholder={storedCredential && !hasReplacement
-                ? "••••••••　已安全儲存"
-                : undefined}
-              value={String(values[field.key] ?? "")}
-              onfocus={() => (focusedCredentialKeys[field.key] = true)}
-              oninput={(e: Event) =>
-                (values[field.key] = (
-                  e.currentTarget as HTMLInputElement
-                ).value)}
-            />
-          </label>
-        {/each}
-      </div>
+  {#if fields.length > 0}
+    <section class="mt-4 overflow-hidden rounded-xl border border-border">
       <div
-        class="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-paper/70 px-4 py-3"
+        class="flex flex-wrap items-start justify-between gap-2 border-b border-border bg-muted/45 px-4 py-3"
       >
-        <p class="text-sm text-muted-foreground">
-          {connectorId === "tdcc"
-            ? tdccConnectionReady
-              ? "重新填寫任一欄位會清除舊的登入狀態並重新驗證。"
-              : "按下後會先登入集保；只有集保要求裝置驗證時才會寄信。"
-            : "儲存完成後，再使用上方的同步按鈕測試連線。"}
-        </p>
-        {#if connectorId === "tdcc"}
-          <Button
-            size="sm"
-            disabled={$connectTdcc.isPending ||
-              $verifyOtp.isPending ||
-              syncBusy ||
-              tdccSyncPolling !== null ||
-              demoMode}
-            onclick={() => {
-              error = "";
-              tdccSetupStep = "credentials";
-              $connectTdcc.mutate();
-            }}
-            ><ShieldCheck class="size-4" />{$connectTdcc.isPending ||
-            (tdccSyncPolling !== null && !tdccConnectionReady)
-              ? "正在連線…"
-              : tdccConnectionReady
-                ? "更新並重新連線"
-                : "連線並取得驗證碼"}</Button
-          >
-        {:else}
-          <Button
-            size="sm"
-            disabled={$save.isPending}
-            onclick={() => {
-              error = "";
-              $save.reset();
-              $save.mutate(buildConfig());
-            }}
-            ><Save class="size-4" />{$save.isPending
-              ? "儲存中…"
-              : "儲存憑證"}</Button
-          >
-        {/if}
+        <div>
+          <h3 class="text-sm font-semibold">
+            {connectorId === "tdcc" ? "集保 App 身分驗證" : "連線憑證"}
+          </h3>
+          <p class="mt-0.5 text-sm text-muted-foreground">
+            {connectorId === "tdcc"
+              ? "請使用集保 e 存摺 App 的登入資料；不是券商網路下單密碼。"
+              : "已儲存的機密欄位不會顯示內容；留白會維持原值。"}
+          </p>
+        </div>
+        {#if save.isSuccess}<span
+            class="rounded-full bg-moss/10 px-2.5 py-1 text-sm font-semibold text-moss"
+            >已安全儲存</span
+          >{/if}
       </div>
-    </form>
-  </section>
-  {#if $save.isError}<p class="mt-2 text-sm font-medium text-coral">
-      儲存失敗：{error}
-    </p>{/if}
+      <form autocomplete="off" onsubmit={(event) => event.preventDefault()}>
+        <div class="grid gap-3 p-4">
+          {#each fields as field (field.key)}
+            {@const storedCredential = Boolean(
+              settings.data?.configured &&
+              (connectorId === "sinotrade"
+                ? settings.data.credentialsComplete
+                : connectorId !== "tdcc" || tdccCredentialsComplete),
+            )}
+            {@const hasReplacement = Boolean(String(values[field.key] ?? ""))}
+            <label class="grid gap-1.5 text-sm font-medium">
+              <span class="flex flex-wrap items-center gap-2">
+                <span>{field.label}</span>
+                {#if storedCredential}
+                  <span
+                    class={`rounded-full px-2 py-0.5 text-sm font-semibold ${hasReplacement ? "bg-steel/10 text-steel" : "bg-moss/10 text-moss"}`}
+                  >
+                    {hasReplacement ? "將更新" : "已儲存"}
+                  </span>
+                {/if}
+              </span>
+              {#if field.type === "select"}
+                <!-- 設定 API 不回傳憑證內容，已儲存時無法得知目前選項，故提供「維持目前設定」。 -->
+                <Select
+                  class={storedCredential && !hasReplacement
+                    ? "bg-moss/[0.035]"
+                    : ""}
+                  name={`tfh-${connectorId}-${field.key}`}
+                  disabled={sinotradeCredentialLocked}
+                  value={selectDisplayValue(
+                    field,
+                    values[field.key],
+                    storedCredential,
+                  )}
+                  onchange={(e: Event) =>
+                    (values[field.key] = (
+                      e.currentTarget as HTMLSelectElement
+                    ).value)}
+                >
+                  {#if storedCredential}<option value="">維持目前設定</option
+                    >{/if}
+                  {#each field.options ?? [] as option (option.value)}
+                    <option value={option.value}>{option.label}</option>
+                  {/each}
+                </Select>
+              {:else}
+                <Input
+                  class={storedCredential && !hasReplacement
+                    ? "bg-moss/[0.035] placeholder:text-ink/55"
+                    : ""}
+                  type={field.type}
+                  disabled={sinotradeCredentialLocked}
+                  name={`tfh-${connectorId}-${field.key}`}
+                  autocomplete={field.type === "password"
+                    ? "new-password"
+                    : "off"}
+                  autocapitalize="none"
+                  spellcheck={false}
+                  readonly={!focusedCredentialKeys[field.key]}
+                  data-1p-ignore
+                  data-lpignore="true"
+                  data-form-type="other"
+                  placeholder={storedCredential && !hasReplacement
+                    ? "••••••••　已安全儲存"
+                    : undefined}
+                  value={String(values[field.key] ?? "")}
+                  onfocus={() => (focusedCredentialKeys[field.key] = true)}
+                  oninput={(e: Event) =>
+                    (values[field.key] = (
+                      e.currentTarget as HTMLInputElement
+                    ).value)}
+                />
+              {/if}
+            </label>
+          {/each}
+        </div>
+        <div
+          class="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-paper/70 px-4 py-3"
+        >
+          <p class="text-sm text-muted-foreground">
+            {connectorId === "tdcc"
+              ? tdccConnectionReady
+                ? "重新填寫任一欄位會清除舊的登入狀態並重新驗證。"
+                : "按下後會先登入集保；只有集保要求裝置驗證時才會寄信。"
+              : connectorId === "sinotrade"
+                ? "可直接按上方「連線並同步」儲存憑證並接續驗證；留白會維持已儲存的值。"
+                : "儲存完成後，再使用上方的同步按鈕測試連線。"}
+          </p>
+          {#if connectorId === "tdcc"}
+            <Button
+              size="sm"
+              disabled={connectTdcc.isPending ||
+                verifyOtp.isPending ||
+                syncBusy ||
+                durableSyncPolling !== null ||
+                demoMode}
+              onclick={() => {
+                error = "";
+                tdccSetupStep = "credentials";
+                connectTdcc.mutate();
+              }}
+              ><ShieldCheck class="size-4" />{connectTdcc.isPending ||
+              (durableSyncPolling !== null && !tdccConnectionReady)
+                ? "正在連線…"
+                : tdccConnectionReady
+                  ? "更新並重新連線"
+                  : "連線並取得驗證碼"}</Button
+            >
+          {:else}
+            <Button
+              size="sm"
+              disabled={save.isPending || sinotradeCredentialLocked}
+              onclick={() => {
+                error = "";
+                save.reset();
+                save.mutate(buildConfig());
+              }}
+              ><Save class="size-4" />{save.isPending
+                ? "儲存中…"
+                : "儲存憑證"}</Button
+            >
+          {/if}
+        </div>
+      </form>
+    </section>
+    {#if save.isError}<p class="mt-2 text-sm font-medium text-coral">
+        儲存失敗：{error}
+      </p>{/if}
+  {/if}
   {#if connectorId === "tdcc" && (tdccSetupStep === "email" || tdccSetupStep === "sms")}<div
       class="mt-3 overflow-hidden rounded-xl border border-steel/20 bg-steel/[0.055]"
     >
-      <div class="flex items-start gap-3 border-b border-steel/15 px-4 py-3">
-        <span
-          class="grid size-9 shrink-0 place-items-center rounded-full bg-steel/10 text-steel"
-        >
-          {#if tdccSetupStep === "sms"}<Smartphone
-              class="size-4.5"
-            />{:else}<Mail class="size-4.5" />{/if}
-        </span>
-        <div>
-          <p class="text-sm font-semibold text-ink">
-            {tdccSetupStep === "sms"
-              ? "簡訊驗證碼已寄出"
-              : "Email 驗證碼已寄出"}
-          </p>
-          <p class="mt-0.5 text-sm leading-relaxed text-ink/60">
-            {tdccSetupStep === "sms"
-              ? "Email 驗證已通過；請輸入集保寄到手機的驗證碼。"
-              : "請查看集保帳號登記的電子信箱，也別忘了檢查垃圾郵件匣。"}
-          </p>
-        </div>
-      </div>
+      {@render verificationHeader(
+        tdccSetupStep === "sms" ? "sms" : "email",
+        tdccSetupStep === "sms" ? "簡訊驗證碼已寄出" : "Email 驗證碼已寄出",
+        tdccSetupStep === "sms"
+          ? "Email 驗證已通過；請輸入集保寄到手機的驗證碼。"
+          : "請查看集保帳號登記的電子信箱，也別忘了檢查垃圾郵件匣。",
+        null,
+      )}
       <div class="grid gap-3 p-4 sm:grid-cols-[minmax(0,1fr)_auto]">
         <label class="grid gap-1.5 text-sm font-medium">
           一次性驗證碼
           <Input
-            class="bg-white/80 tracking-[0.2em]"
+            class="bg-card/80 tracking-[0.2em]"
             inputmode="numeric"
             autocomplete="one-time-code"
             placeholder="輸入驗證碼"
@@ -1777,12 +1958,12 @@
         <Button
           class="self-end"
           size="sm"
-          disabled={$verifyOtp.isPending || !otp.trim()}
+          disabled={verifyOtp.isPending || !otp.trim()}
           onclick={() => {
             error = "";
-            $verifyOtp.mutate();
+            verifyOtp.mutate();
           }}
-          ><ShieldCheck class="size-4" />{$verifyOtp.isPending
+          ><ShieldCheck class="size-4" />{verifyOtp.isPending
             ? "驗證與同步中…"
             : "驗證並完成首次同步"}</Button
         >
@@ -1801,12 +1982,12 @@
         {#if tdccSetupStep === "email"}<Button
             size="sm"
             variant="outline"
-            disabled={$sync.isPending}
+            disabled={sync.isPending}
             onclick={() => {
               error = "";
-              $sync.mutate("default");
+              sync.mutate("default");
             }}
-            ><RefreshCw class="size-4" />{$sync.isPending
+            ><RefreshCw class="size-4" />{sync.isPending
               ? "重新寄送中…"
               : "重新寄送 Email"}</Button
           >{/if}
@@ -1816,62 +1997,45 @@
     <div
       class="mt-3 overflow-hidden rounded-xl border border-steel/20 bg-steel/[0.055]"
     >
-      <div class="flex items-start gap-3 border-b border-steel/15 px-4 py-3">
-        <span
-          class="grid size-9 shrink-0 place-items-center rounded-full bg-steel/10 text-steel"
-        >
-          {#if cathayVerificationStep === "sms"}<Smartphone
-              class="size-4.5"
-            />{:else}<Mail class="size-4.5" />{/if}
-        </span>
-        <div>
-          <p class="text-sm font-semibold text-ink">
-            {cathayVerificationExpired
-              ? "驗證工作階段已逾時"
-              : cathayVerificationStep === "choose"
-                ? "需要額外驗證"
-                : cathayVerificationStep === "sms"
-                  ? "簡訊驗證碼已寄出"
-                  : "Email 驗證碼已寄出"}
-          </p>
-          <p class="mt-0.5 text-sm leading-relaxed text-ink/60">
-            {cathayVerificationExpired
-              ? "為避免持續占用 Browser Run，驗證工作階段已關閉，請重新同步。"
-              : cathayVerificationStep === "choose"
-                ? "國泰世華要求額外驗證，請選擇驗證碼寄送方式。"
-                : cathayVerificationStep === "sms"
-                  ? "請輸入國泰世華寄到手機的驗證碼。"
-                  : "請查看國泰世華帳號登記的電子信箱，也別忘了檢查垃圾郵件匣。"}
-          </p>
-          {#if !cathayVerificationExpired && cathayVerificationSecondsRemaining !== null}
-            <p class="mt-1 text-xs font-semibold text-steel" aria-live="polite">
-              請於 {cathayCountdownLabel(cathayVerificationSecondsRemaining)}
-              內完成驗證
-            </p>
-          {/if}
-        </div>
-      </div>
+      {@render verificationHeader(
+        cathayVerificationStep === "sms" ? "sms" : "email",
+        cathayVerificationExpired
+          ? "驗證工作階段已逾時"
+          : cathayVerificationStep === "choose"
+            ? "需要額外驗證"
+            : cathayVerificationStep === "sms"
+              ? "簡訊驗證碼已寄出"
+              : "Email 驗證碼已寄出",
+        cathayVerificationExpired
+          ? "為避免持續占用 Browser Run，驗證工作階段已關閉，請重新同步。"
+          : cathayVerificationStep === "choose"
+            ? "國泰世華要求額外驗證，請選擇驗證碼寄送方式。"
+            : cathayVerificationStep === "sms"
+              ? "請輸入國泰世華寄到手機的驗證碼。"
+              : "請查看國泰世華帳號登記的電子信箱，也別忘了檢查垃圾郵件匣。",
+        cathayVerificationExpired ? null : cathayVerificationSecondsRemaining,
+      )}
       {#if cathayVerificationExpired}
         <div class="p-4">
           <Button
             size="sm"
-            disabled={$sync.isPending}
+            disabled={sync.isPending}
             onclick={restartCathayVerification}
             ><RefreshCw
-              class={$sync.isPending ? "size-4 animate-spin" : "size-4"}
-            />{$sync.isPending ? "重新連線中…" : "重新開始驗證"}</Button
+              class={sync.isPending ? "size-4 animate-spin" : "size-4"}
+            />{sync.isPending ? "重新連線中…" : "重新開始驗證"}</Button
           >
         </div>
       {:else if cathayVerificationStep === "choose"}
         <div class="flex flex-wrap gap-2 p-4">
           <Button
             size="sm"
-            disabled={$requestCathayOtp.isPending || $verifyCathayOtp.isPending}
+            disabled={requestCathayOtp.isPending || verifyCathayOtp.isPending}
             onclick={() => {
               error = "";
-              $requestCathayOtp.mutate("email");
+              requestCathayOtp.mutate("email");
             }}
-            ><Mail class="size-4" />{$requestCathayOtp.isPending &&
+            ><Mail class="size-4" />{requestCathayOtp.isPending &&
             cathayOtpChannel === "email"
               ? "寄送中…"
               : "使用 Email"}</Button
@@ -1879,12 +2043,12 @@
           <Button
             size="sm"
             variant="outline"
-            disabled={$requestCathayOtp.isPending || $verifyCathayOtp.isPending}
+            disabled={requestCathayOtp.isPending || verifyCathayOtp.isPending}
             onclick={() => {
               error = "";
-              $requestCathayOtp.mutate("sms");
+              requestCathayOtp.mutate("sms");
             }}
-            ><Smartphone class="size-4" />{$requestCathayOtp.isPending &&
+            ><Smartphone class="size-4" />{requestCathayOtp.isPending &&
             cathayOtpChannel === "sms"
               ? "寄送中…"
               : "使用簡訊"}</Button
@@ -1895,7 +2059,7 @@
           <label class="grid gap-1.5 text-sm font-medium">
             驗證碼後 6 位數字
             <Input
-              class="bg-white/80 tracking-[0.2em]"
+              class="bg-card/80 tracking-[0.2em]"
               inputmode="numeric"
               autocomplete="one-time-code"
               placeholder="例如 310307（不含英文前綴）"
@@ -1905,12 +2069,12 @@
           <Button
             class="self-end"
             size="sm"
-            disabled={$verifyCathayOtp.isPending || !otp.trim()}
+            disabled={verifyCathayOtp.isPending || !otp.trim()}
             onclick={() => {
               error = "";
-              $verifyCathayOtp.mutate();
+              verifyCathayOtp.mutate();
             }}
-            ><ShieldCheck class="size-4" />{$verifyCathayOtp.isPending
+            ><ShieldCheck class="size-4" />{verifyCathayOtp.isPending
               ? "驗證與同步中…"
               : "驗證並完成首次同步"}</Button
           >
@@ -1925,18 +2089,18 @@
               otp = "";
               cathayOtpChannel = null;
               cathayVerificationStep = "choose";
-              $requestCathayOtp.reset();
+              requestCathayOtp.reset();
             }}>返回選擇驗證方式</button
           >
           <Button
             size="sm"
             variant="outline"
-            disabled={$requestCathayOtp.isPending || !cathayOtpChannel}
+            disabled={requestCathayOtp.isPending || !cathayOtpChannel}
             onclick={() => {
               error = "";
-              $requestCathayOtp.mutate(cathayOtpChannel!);
+              requestCathayOtp.mutate(cathayOtpChannel!);
             }}
-            ><RefreshCw class="size-4" />{$requestCathayOtp.isPending
+            ><RefreshCw class="size-4" />{requestCathayOtp.isPending
               ? "重新寄送中…"
               : cathayOtpChannel === "sms"
                 ? "重新寄送簡訊"
@@ -1950,45 +2114,37 @@
     <div
       class="mt-3 overflow-hidden rounded-xl border border-steel/20 bg-steel/[0.055]"
     >
-      <div class="flex items-start gap-3 border-b border-steel/15 px-4 py-3">
-        <span
-          class="grid size-9 shrink-0 place-items-center rounded-full bg-steel/10 text-steel"
-        >
-          <Smartphone class="size-4.5" />
-        </span>
-        <div>
-          <p class="text-sm font-semibold text-fg">簡訊驗證碼已寄出</p>
-          <p class="mt-0.5 text-sm leading-relaxed text-fg/60">
-            {megabankOtpMessage}
-          </p>
-          <p class="mt-1 text-xs font-semibold text-steel" aria-live="polite">
-            請於 {cathayCountdownLabel(megabankOtpSecondsRemaining)} 內完成驗證
-          </p>
-        </div>
-      </div>
+      {@render verificationHeader(
+        "sms",
+        connectorId === "fubon" ? "雙重驗證碼已寄出" : "簡訊驗證碼已寄出",
+        megabankOtpMessage,
+        megabankOtpSecondsRemaining,
+      )}
       <div class="grid gap-3 p-4 sm:grid-cols-[minmax(0,1fr)_auto]">
         <label class="grid gap-1.5 text-sm font-medium">
-          簡訊驗證碼
+          {connectorId === "fubon" ? "簡訊／Email 驗證碼" : "簡訊驗證碼"}
           <Input
             class="bg-card/80 tracking-[0.2em]"
             inputmode="numeric"
             autocomplete="one-time-code"
-            pattern={"[0-9]{4,8}"}
-            maxlength={8}
-            placeholder="4-8 位數字驗證碼"
+            pattern={connectorId === "fubon" ? "[0-9]{6}" : "[0-9]{4,8}"}
+            maxlength={connectorId === "fubon" ? 6 : 8}
+            placeholder={connectorId === "fubon"
+              ? "6 位數字驗證碼"
+              : "4-8 位數字驗證碼"}
             bind:value={megabankOtp}
           />
         </label>
         <Button
           class="self-end"
           size="sm"
-          disabled={$verifyMegabankOtp.isPending ||
-            !/^\d{4,8}$/.test(megabankOtp.trim())}
+          disabled={verifyMegabankOtp.isPending ||
+            !otpPattern.test(megabankOtp.trim())}
           onclick={() => {
             error = "";
-            $verifyMegabankOtp.mutate();
+            verifyMegabankOtp.mutate();
           }}
-          ><ShieldCheck class="size-4" />{$verifyMegabankOtp.isPending
+          ><ShieldCheck class="size-4" />{verifyMegabankOtp.isPending
             ? "驗證並同步中…"
             : "驗證並同步"}</Button
         >
@@ -2012,33 +2168,24 @@
     >
       {error}
     </p>{/if}
-  <p class="mt-3 text-sm text-ink/50">
-    {connectorId === "nextbank"
-      ? "將來銀行同步會嘗試辨識圖形驗證碼；需要時使用手動驗證。每次查詢後登出，投資持倉尚未接入。"
-      : connectorId === "sinopac"
-        ? "永豐 session 失效時會由 Gemma 4 自動辨識並登入，連續三次失敗後才需人工驗證。"
-        : connectorId === "obank"
-          ? "王道手動與排程同步都會在必要時接管其他登入中的裝置；同步會直接使用 App API，並由 Gemma 4 自動辨識四位英數驗證碼。"
-          : connectorId === "firstbank"
-            ? "第一銀行網銀 session 失效時會自動辨識圖形驗證碼並登入；也可改用人工輸入。"
-            : connectorId === "kgibank"
-              ? "凱基每次同步都會自動辨識 6 位數圖形驗證碼，連續失敗後可改用人工輸入。同一帳號僅允許單一登入，同步會登出行動銀行 App；同步完成後會自動登出網銀。"
-              : connectorId === "tdcc"
-                ? "排程同步不會在背景寄送驗證碼；登入失效時會標記為需要重新驗證。"
-                : connectorId === "cathaybk"
-                  ? "首次驗證會加入信任裝置；信任失效時需在手動同步中重新取得驗證碼。"
-                  : connectorId === "megabank"
-                    ? "兆豐同步直接使用 App API，以一般帳密登入並辨識五位數圖形驗證碼；也可改用人工輸入。"
-                    : connectorId === "ctbc"
-                      ? "中信 App 核准只適用於當次登入，目前尚未支援網銀的信任瀏覽器功能。需要兩階段驗證時請在此完成；銀行仍可能要求再次核准或換密碼。"
-                      : connectorId === "rakuten"
-                        ? "樂天網銀驗證碼會先以 Workers AI 自動辨識，失敗時改由人工輸入；每次同步都重新登入，結束時登出，不保留 session。"
-                        : connectorId === "hsbc"
-                          ? "匯豐同步使用信用卡網路服務（card.hsbc.com.tw）的 API，以帳密登入並由 Workers AI 辨識英數驗證碼，失敗時改由人工輸入；每次同步都重新登入，結束時登出。"
-                          : connectorId === "richart"
-                            ? "Richart 同步直接使用網銀 API，以身分證字號與帳密登入並由 Workers AI 辨識 4-5 位數字檢核碼，失敗時改由人工輸入；每次同步都重新登入，結束時登出。"
-                            : connectorId === "dbs"
-                              ? "星展同步透過雲端瀏覽器呼叫網銀 API，以使用者代號與密碼登入；每次同步都重新登入，結束時登出，不會觸發簡訊驗證。信用卡只顯示已出帳應繳。"
-                              : "輸入完帳號密碼後，請先按「儲存設定」，再按「同步」。"}
-  </p>
+  {#if !captchaBank && connectorId !== "sinotrade"}
+    <p class="mt-3 text-sm text-ink/50">
+      {CONNECTOR_NOTES[connectorId] ??
+        "輸入完帳號密碼後，請先按「儲存設定」，再按「同步」。"}
+    </p>
+  {/if}
+  {#if settings.data?.configured}
+    <UnlinkConnector
+      {api}
+      {connectorId}
+      {title}
+      {demoMode}
+      syncBusy={Boolean(job?.running)}
+      credentialBusy={save.isPending ||
+        connectTdcc.isPending ||
+        sinotradeStartBusy ||
+        sinotradeVerificationBusy}
+      {onUnlinked}
+    />
+  {/if}
 </Card>

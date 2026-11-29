@@ -3,7 +3,8 @@ import { activityDateKey } from "./list";
 import type { ActivityItem } from "./types";
 
 export type ActivityFlowFilter = "all" | ActivityFlow;
-export type ActivitySourceFilter = "all" | "bank" | "card" | "invoice";
+export type ActivitySourceFilter =
+  "all" | "bank" | "card" | "invoice" | "manual";
 
 export interface ActivityCategoryFilter {
   flow: ActivityFlow;
@@ -33,12 +34,16 @@ export function filterActivities(
     const matchesSource =
       filters.source === "all" ||
       item.source === filters.source ||
-      (filters.source === "invoice" && Boolean(item.invoiceId));
+      (filters.source === "invoice" && Boolean(item.invoiceId)) ||
+      (filters.source === "manual" && item.manual === true);
     const matchesSearch =
       !normalizedSearch ||
-      `${item.title} ${item.subtitle} ${item.institutionName ?? ""} ${item.accountName ?? ""} ${item.category} ${item.searchText ?? ""}`
+      `${item.title} ${item.subtitle} ${item.institutionName ?? ""} ${item.accountName ?? ""} ${item.category} ${item.searchText ?? ""} ${item.note ?? ""}`
         .toLowerCase()
-        .includes(normalizedSearch);
+        .includes(normalizedSearch) ||
+      item.matchedInvoiceLines?.some((line) =>
+        line.description.toLowerCase().includes(normalizedSearch),
+      );
     const matchesCategory =
       !filters.category ||
       (item.category === filters.category.category &&

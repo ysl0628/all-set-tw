@@ -7,7 +7,8 @@ import type { BankTransactionStatus } from "@taiwan-fin-hub/shared";
 export interface NetWorthHistoryPoint {
   date: string; // YYYY-MM-DD
   netWorth: number;
-  assetType?: "total" | "stock" | "fund";
+  /** `tw_stock` 只由直接券商寫入，走勢查詢與集保的台股 `stock` 合併後才輸出為 `stock`。 */
+  assetType?: "total" | "stock" | "tw_stock" | "fund" | "crypto";
 }
 
 export interface CreditCardBill {
@@ -52,7 +53,7 @@ export interface InvoiceLineItem {
   raw?: unknown;
 }
 
-export type AssetType = "stock" | "etf" | "fund";
+export type AssetType = "stock" | "etf" | "fund" | "crypto";
 
 export interface InvestmentPosition {
   id: string;
@@ -61,9 +62,19 @@ export interface InvestmentPosition {
   assetType: AssetType;
   symbol?: string;
   name: string;
+  /** 證券商代碼；來源未能可靠辨識帳戶時留空。 */
+  brokerNo?: string;
+  /** 證券商帳號；來源未能可靠辨識帳戶時留空。 */
+  brokerAccount?: string;
+  /** 市場代碼，例如 TW、US；來源未能可靠辨識市場時留空。 */
+  market?: "TW" | "US" | (string & {});
   quantity?: number;
   marketValue?: number;
   cashBalance?: number;
+  /** 來源提供的持倉成本；無法取得時留空。 */
+  costBasis?: number;
+  /** 來源提供的未實現損益；無法取得時留空。 */
+  unrealizedPnl?: number;
   currency: string;
   asOfDate: string;
   raw?: unknown;
@@ -79,7 +90,7 @@ export interface InvestmentTransaction {
   brokerName?: string;
   symbol?: string;
   name?: string;
-  assetType?: AssetType | "bond" | "unknown";
+  assetType?: "stock" | "etf" | "fund" | "bond" | "unknown";
   tradeDate?: string;
   postedDate?: string;
   transactionCode?: string;
@@ -87,6 +98,8 @@ export interface InvestmentTransaction {
   quantity?: number;
   price?: number;
   amount?: number;
+  /** 來源提供的賣出已實現損益（已扣費稅）；買進或來源沒有完整成本時留空。 */
+  realizedPnl?: number;
   currency: string;
   raw?: unknown;
 }
@@ -115,7 +128,20 @@ export interface BankAccount {
   maturityDate?: string;
   inactiveAt?: string;
   creditLimit?: number;
+  /**
+   * 銀行頁面揭露的自動扣繳帳戶（信用卡／貸款）。undefined 表示本次未取得，
+   * 保留既有資料；null 表示銀行明確顯示未設定自動扣繳。
+   */
+  autopayAccount?: AutopayAccountHint | null;
   raw?: unknown;
+}
+
+/** 只保存銀行代碼、末四碼與可對應的存款 sourceId；不得放入完整帳號。 */
+export interface AutopayAccountHint {
+  bankCode?: string;
+  last4?: string;
+  /** 來源能以完整帳號算出自家存款帳戶 sourceId 時填入，用於精準對應。 */
+  depositSourceId?: string;
 }
 
 export interface BankBalanceSnapshot {
@@ -152,5 +178,9 @@ export interface BankTransaction {
   description?: string;
   counterparty?: string;
   status?: BankTransactionStatus;
+  /** Physical card in a shared credit account; display only, never identity. */
+  cardLast4?: string;
+  /** Set only when the connector can map cardLast4 to exactly one named card. */
+  cardName?: string;
   raw?: unknown;
 }

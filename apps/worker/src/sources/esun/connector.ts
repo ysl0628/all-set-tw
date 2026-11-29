@@ -1,3 +1,4 @@
+import { depositAccountName } from "../deposit-account-name";
 import type { SyncResult } from "../types";
 import {
   prepareBrowserLoginWithRetry,
@@ -22,6 +23,7 @@ import type {
   CreditCardBill,
 } from "../financial-types";
 import { BANK_SYNC_MONTHS } from "../sync-window";
+import { creditCardLiabilityBalance } from "../credit-card-liability";
 import { reportSyncProgress } from "../sync-progress";
 import { type EsunConfig } from "./protocol";
 
@@ -176,6 +178,17 @@ async function loginWithBrowser(
 
 async function loginMobilePage(page: Page, config: EsunConfig) {
   await page.waitForSelector('input[name="id"]', { timeout: 30000 });
+  // 表單出現後，入口網站仍在背景載入 mib-header / mib-footer 共用子服務的 JS chunk。
+  // 在它們完成前點擊登入，不會送出 doAction，最後只會等到逾時。這些 chunk 執行完畢時
+  // 會渲染 header.mib-header 與 footer.mib-footer，因此以兩者出現作為可以登入的條件。
+  await page
+    .waitForFunction(
+      () =>
+        Boolean(document.querySelector("header.mib-header")) &&
+        Boolean(document.querySelector("footer.mib-footer")),
+      { timeout: 20000 },
+    )
+    .catch(() => undefined);
   await page.type('input[name="id"]', config.userId!.toUpperCase());
   await page.type('input[name="userName"]', config.account!);
   await page.type('input[name="pxssword"]', config.password!);
@@ -525,7 +538,10 @@ async function scrapeCreditCards(client: EsunHttpClient): Promise<Scraped> {
     {
       accountId: balanceAccountId,
       sourceId: `${balanceAccountId}:${asOfAt}`,
-      balance: -balances.outstanding,
+      balance: creditCardLiabilityBalance(
+        balances.unpaidStatementBalance,
+        balances.unposted,
+      ),
       statementBalance: balances.statementBalance,
       paymentDueDate: balances.paymentDueDate,
       statementClosingDate: balances.statementClosingDate,
@@ -636,9 +652,12 @@ async function scrapeDepositAccounts(
     bankAccounts.push({
       sourceId: accountId,
       institutionName: "玉山銀行",
-      accountName:
+      accountName: depositAccountName(
+        account.alias,
+        account.accountNo,
         account.alias ||
-        (foreign ? `玉山外幣帳戶 (${account.currency})` : "玉山臺幣帳戶"),
+          (foreign ? `玉山外幣帳戶 (${account.currency})` : "玉山臺幣帳戶"),
+      ),
       accountType: "savings",
       currency: account.currency,
     });
@@ -1188,19 +1207,17 @@ class EsunHttpClient implements EsunPortalApi {
     path: string,
     init: RequestInit,
   ): Promise<EsunApiResponse<T>> {
+    const headers = new Headers({
+      accept: "application/json, text/javascript, */*; q=0.01",
+      "content-type": "application/json",
+      referer: "https://ebank.esunbank.com.tw/indexMobile.jsp",
+      txnduptoken: this.txnDupToken ?? "",
+      "x-requested-with": "XMLHttpRequest",
+    });
+    new Headers(init.headers).forEach((value, key) => headers.set(key, value));
     return this.requestJson<EsunApiResponse<T>>(
       new URL(path, HOME_URL).toString(),
-      {
-        ...init,
-        headers: {
-          accept: "application/json, text/javascript, */*; q=0.01",
-          "content-type": "application/json",
-          referer: "https://ebank.esunbank.com.tw/indexMobile.jsp",
-          txnduptoken: this.txnDupToken ?? "",
-          "x-requested-with": "XMLHttpRequest",
-          ...init.headers,
-        },
-      },
+      { ...init, headers },
     );
   }
 

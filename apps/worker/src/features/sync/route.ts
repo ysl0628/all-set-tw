@@ -1,168 +1,117 @@
-import {
-  ObankConnectionError,
-  ObankProtocolError,
-} from "../../sources/obank/mobile-api";
-import {
-  MegabankConnectionError,
-  MegabankProtocolError,
-  MegabankVerificationRequiredError,
-} from "../../sources/megabank/mobile-api";
-import { HsbcApiError } from "../../sources/hsbc/api";
-import {
-  RICHART_CAPTCHA_PATTERN,
-  RichartApiError,
-} from "../../sources/richart/api";
 import { zValidator } from "@hono/zod-validator";
 import { type Context, type Hono } from "hono";
 import { z } from "zod";
-import { BrowserRunCapacityError } from "../../sources/browser";
-import {
-  FirstbankBrowserCapacityError,
-  FirstbankConnectionError,
-  FirstbankVerificationRequiredError,
-} from "../../sources/firstbank/connector";
-import {
-  HncbBrowserCapacityError,
-  HncbConnectionError,
-  HncbVerificationRequiredError,
-} from "../../sources/hncb/connector";
-import {
-  KgibankBrowserCapacityError,
-  KgibankVerificationRequiredError,
-} from "../../sources/kgibank/connector";
-import {
-  RakutenBrowserCapacityError,
-  RakutenConnectionError,
-  RakutenVerificationRequiredError,
-} from "../../sources/rakuten/connector";
-import { SinopacBrowserCapacityError } from "../../sources/sinopac/connector";
-import { TaishinBrowserCapacityError } from "../../sources/taishin/connector";
 import type { AppBindings } from "../../platform/env";
 import { honoFactory } from "../../platform/hono";
 import { jsonError } from "../../platform/http";
 import { validationHook } from "../../platform/validation";
-import {
-  NeedsUserActionError,
-  safeErrorMessage,
-  SyncAlreadyRunningError,
-} from "./errors";
-import { classifySyncError } from "./error-response";
-import {
-  SYNC_SCOPE_ALL,
-  TDCC_SCOPE_BANK,
-  TDCC_SCOPE_INVESTMENTS,
-  TDCC_SCOPE_TRADES,
-  type SyncOutcome,
-} from "./types";
+import { NeedsUserActionError, SyncAlreadyRunningError } from "./errors";
+import { classifySyncError, type ClassifiedSyncError } from "./error-response";
+import { SYNC_SCOPE_ALL, type SyncOutcome } from "./types";
 import {
   cancelQueuedManualSync,
   startQueuedManualSync,
   withManualSyncLock,
 } from "./manual-sync";
-import { prepareConnectorChallenge, runConnectorSync } from "./registry";
+import {
+  challengeConnectorIds,
+  challengeFailureCode,
+  manualSyncBody,
+  manualSyncConnectorIds,
+  prepareConnectorChallenge,
+  runConnectorSync,
+} from "./registry";
 import {
   cancelQueuedTdccSyncRun,
   startTdccSyncRun,
 } from "../../sources/tdcc/sync";
 import { enqueueManualSyncRun, enqueueTdccSyncChunk } from "./scheduling/queue";
-import type { ConnectorId } from "@taiwan-fin-hub/shared";
+import { connectorCatalog, type ConnectorId } from "@taiwan-fin-hub/shared";
 import type { TdccRunScope } from "../../sources/tdcc/run-repository";
+import {
+  startSinotradeConnection,
+  finishSinotradeConnection,
+  cancelSinotradeConnection,
+  readSinotradeConnectionStatus,
+  verifySinotradeConnection,
+} from "../../sources/sinotrade/sync";
+import { sinotradeVerificationInputSchema } from "../../sources/sinotrade/session-protocol";
 
 const tdccSyncBodySchema = z.object({
   otp: z.string().min(1).optional(),
   otpChannel: z.enum(["email", "sms"]).optional(),
 });
 
-const sinopacSyncBodySchema = z.object({
-  captcha: z
-    .string()
-    .regex(/^\d{6}$/)
-    .optional(),
-});
-
-const taishinSyncBodySchema = z.object({
-  captcha: z
-    .string()
-    .regex(/^\d{4,8}$/)
-    .optional(),
-});
-
-const hncbSyncBodySchema = z.object({
-  captcha: z
-    .string()
-    .regex(/^\d{4,8}$/)
-    .optional(),
-});
-
-const rakutenSyncBodySchema = z.object({
-  captcha: z
-    .string()
-    .regex(/^[A-Za-z0-9]{4}$/)
-    .optional(),
-});
-
-const kgibankSyncBodySchema = z.object({
-  captcha: z
-    .string()
-    .regex(/^\d{6}$/)
-    .optional(),
-});
-
-const obankSyncBodySchema = z.object({
-  captcha: z
-    .string()
-    .regex(/^[A-Za-z0-9]{4}$/)
-    .optional(),
-});
-
-const firstbankSyncBodySchema = z.object({
-  captcha: z
-    .string()
-    .regex(/^[A-Za-z0-9]{4,8}$/)
-    .optional(),
-});
-
-const hsbcSyncBodySchema = z.object({
-  captcha: z
-    .string()
-    .regex(/^[A-Za-z0-9]{4,8}$/)
-    .optional(),
-});
-
-const richartSyncBodySchema = z.object({
-  captcha: z.string().regex(RICHART_CAPTCHA_PATTERN).optional(),
-});
-
-const cathaySyncBodySchema = z.object({
-  otp: z.string().min(1).optional(),
-  otpChannel: z.enum(["email", "sms"]).optional(),
-});
-
-const ctbcSyncBodySchema = z
-  .object({
-    verification: z.enum(["check", "email", "restart"]).optional(),
-    otp: z
-      .string()
-      .regex(/^\d{4}$/)
-      .optional(),
-  })
-  .refine((value) => !(value.verification && value.otp));
-
-const megabankSyncBodySchema = z.object({
-  captcha: z
-    .string()
-    .regex(/^\d{5}$/)
-    .optional(),
-  otp: z
-    .string()
-    .regex(/^\d{4,8}$/)
-    .optional(),
-});
-
 export const syncRoutes = honoFactory.createApp();
 registerSyncRoutes(syncRoutes);
 
 function registerSyncRoutes(api: Hono<AppBindings>) {
+  api.use("/connectors/sinotrade/*", async (c, next) => {
+    c.header("Cache-Control", "no-store");
+    c.header("Referrer-Policy", "no-referrer");
+    await next();
+  });
+  api.post(
+    "/connectors/sinotrade/connect",
+    zValidator(
+      "json",
+      z.object({ platform: z.enum(["newweb", "savings"]).default("newweb") }),
+      validationHook("INVALID_REQUEST", "請選擇官方登入平台。"),
+    ),
+    async (c) => {
+      try {
+        return c.json(
+          await startSinotradeConnection(c.env, c.req.valid("json").platform),
+        );
+      } catch (error) {
+        return classifiedErrorResponse(classifySyncError(error));
+      }
+    },
+  );
+  api.post("/connectors/sinotrade/connect/complete", async (c) => {
+    try {
+      return c.json(await finishSinotradeConnection(c.env));
+    } catch (error) {
+      return classifiedErrorResponse(classifySyncError(error));
+    }
+  });
+  api.post("/connectors/sinotrade/connect/cancel", async (c) => {
+    try {
+      return c.json(await cancelSinotradeConnection(c.env));
+    } catch (error) {
+      return classifiedErrorResponse(classifySyncError(error));
+    }
+  });
+  api.post("/connectors/sinotrade/connect/status", async (c) => {
+    try {
+      return c.json(await readSinotradeConnectionStatus(c.env));
+    } catch (error) {
+      return classifiedErrorResponse(classifySyncError(error));
+    }
+  });
+  api.post(
+    "/connectors/sinotrade/connect/verify",
+    zValidator(
+      "json",
+      sinotradeVerificationInputSchema,
+      validationHook("INVALID_REQUEST", "驗證資料格式錯誤，請檢查後再試。"),
+    ),
+    async (c) => {
+      try {
+        return c.json(
+          await verifySinotradeConnection(c.env, c.req.valid("json")),
+        );
+      } catch (error) {
+        return classifiedErrorResponse(classifySyncError(error));
+      }
+    },
+  );
+  for (const connectorId of challengeConnectorIds) {
+    api.post(`/connectors/${connectorId}/captcha`, (c) =>
+      challengeRouteResponse(c, connectorId),
+    );
+  }
+
   api.post("/connectors/einvoice/sync", async (c) => {
     try {
       const { cancelQueuedEinvoiceSyncRun, startEinvoiceSyncRun } =
@@ -250,494 +199,23 @@ function registerSyncRoutes(api: Hono<AppBindings>) {
     },
   );
 
-  api.post("/connectors/esun/sync", async (c) => {
-    return manualSyncResponse(c, "esun");
-  });
-
-  api.post(
-    "/connectors/cathaybk/sync",
-    zValidator(
-      "json",
-      cathaySyncBodySchema,
-      validationHook("INVALID_REQUEST", "Cathay sync options are invalid."),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "cathaybk", overrides);
-    },
-  );
-
-  api.post(
-    "/connectors/ctbc/sync",
-    zValidator(
-      "json",
-      ctbcSyncBodySchema,
-      validationHook("INVALID_REQUEST", "中國信託驗證選項格式錯誤。"),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "ctbc", overrides);
-    },
-  );
-
-  api.post("/connectors/skbank/sync", async (c) => {
-    return manualSyncResponse(c, "skbank");
-  });
-
-  api.post("/connectors/dbs/sync", async (c) => {
-    return manualSyncResponse(c, "dbs");
-  });
-
-  api.post("/connectors/sinopac/captcha", async (c) => {
-    try {
-      return c.json(await prepareConnectorChallenge(c.env, "sinopac"));
-    } catch (error) {
-      if (error instanceof SyncAlreadyRunningError) {
-        return jsonError(
-          "SYNC_ALREADY_RUNNING",
-          "永豐已有驗證或同步作業正在進行。",
-          409,
-        );
-      }
-      if (error instanceof BrowserRunCapacityError)
-        return browserRunBusyResponse(error);
-      if (error instanceof SinopacBrowserCapacityError) {
-        const response = jsonError("SINOPAC_BROWSER_BUSY", error.message, 429);
-        response.headers.set("Retry-After", String(error.retryAfterSeconds));
-        return response;
-      }
-      if (error instanceof NeedsUserActionError) {
-        return jsonError("USER_ACTION_REQUIRED", error.message, 400);
-      }
-      return jsonError("SINOPAC_CAPTCHA_FAILED", safeErrorMessage(error), 502);
+  for (const connectorId of manualSyncConnectorIds) {
+    const path = `/connectors/${connectorId}/sync`;
+    const body = manualSyncBody(connectorId);
+    if (!body) {
+      api.post(path, (c) => manualSyncResponse(c, connectorId));
+      continue;
     }
-  });
-
-  api.post(
-    "/connectors/sinopac/sync",
-    zValidator(
-      "json",
-      sinopacSyncBodySchema,
-      validationHook("INVALID_REQUEST", "Sinopac sync options are invalid."),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "sinopac", overrides);
-    },
-  );
-
-  api.post("/connectors/taishin/captcha", async (c) => {
-    try {
-      return c.json(await prepareConnectorChallenge(c.env, "taishin"));
-    } catch (error) {
-      if (error instanceof SyncAlreadyRunningError) {
-        return jsonError(
-          "SYNC_ALREADY_RUNNING",
-          "台新已有驗證或同步作業正在進行。",
-          409,
-        );
-      }
-      if (error instanceof BrowserRunCapacityError)
-        return browserRunBusyResponse(error);
-      if (error instanceof TaishinBrowserCapacityError) {
-        const response = jsonError("TAISHIN_BROWSER_BUSY", error.message, 429);
-        response.headers.set("Retry-After", String(error.retryAfterSeconds));
-        return response;
-      }
-      if (error instanceof NeedsUserActionError) {
-        return jsonError("USER_ACTION_REQUIRED", error.message, 400);
-      }
-      return jsonError(
-        "TAISHIN_CONNECTION_FAILED",
-        safeErrorMessage(error),
-        502,
-      );
-    }
-  });
-
-  api.post(
-    "/connectors/taishin/sync",
-    zValidator(
-      "json",
-      taishinSyncBodySchema,
-      validationHook("INVALID_REQUEST", "Taishin sync options are invalid."),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "taishin", overrides);
-    },
-  );
-
-  api.post("/connectors/hncb/captcha", async (c) => {
-    try {
-      return c.json(await prepareConnectorChallenge(c.env, "hncb"));
-    } catch (error) {
-      if (error instanceof SyncAlreadyRunningError) {
-        return jsonError(
-          "SYNC_ALREADY_RUNNING",
-          "華南銀行已有驗證或同步作業正在進行。",
-          409,
-        );
-      }
-      if (error instanceof BrowserRunCapacityError)
-        return browserRunBusyResponse(error);
-      if (error instanceof HncbBrowserCapacityError) {
-        const response = jsonError("HNCB_BROWSER_BUSY", error.message, 429);
-        response.headers.set("Retry-After", String(error.retryAfterSeconds));
-        return response;
-      }
-      if (error instanceof HncbConnectionError) {
-        return jsonError("HNCB_CAPTCHA_FAILED", safeErrorMessage(error), 502);
-      }
-      if (
-        error instanceof NeedsUserActionError ||
-        error instanceof HncbVerificationRequiredError
-      ) {
-        return jsonError("USER_ACTION_REQUIRED", error.message, 400);
-      }
-      return jsonError("HNCB_CAPTCHA_FAILED", safeErrorMessage(error), 502);
-    }
-  });
-
-  api.post(
-    "/connectors/hncb/sync",
-    zValidator(
-      "json",
-      hncbSyncBodySchema,
-      validationHook("INVALID_REQUEST", "HNCB sync options are invalid."),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "hncb", overrides);
-    },
-  );
-
-  api.post("/connectors/rakuten/captcha", async (c) => {
-    try {
-      return c.json(await prepareConnectorChallenge(c.env, "rakuten"));
-    } catch (error) {
-      if (error instanceof SyncAlreadyRunningError) {
-        return jsonError(
-          "SYNC_ALREADY_RUNNING",
-          "樂天國際銀行已有驗證或同步作業正在進行。",
-          409,
-        );
-      }
-      if (error instanceof BrowserRunCapacityError)
-        return browserRunBusyResponse(error);
-      if (error instanceof RakutenBrowserCapacityError) {
-        const response = jsonError("RAKUTEN_BROWSER_BUSY", error.message, 429);
-        response.headers.set("Retry-After", String(error.retryAfterSeconds));
-        return response;
-      }
-      if (error instanceof RakutenConnectionError) {
-        return jsonError(
-          "RAKUTEN_CAPTCHA_FAILED",
-          safeErrorMessage(error),
-          502,
-        );
-      }
-      if (
-        error instanceof NeedsUserActionError ||
-        error instanceof RakutenVerificationRequiredError
-      ) {
-        return jsonError("USER_ACTION_REQUIRED", error.message, 400);
-      }
-      return jsonError("RAKUTEN_CAPTCHA_FAILED", safeErrorMessage(error), 502);
-    }
-  });
-
-  api.post(
-    "/connectors/rakuten/sync",
-    zValidator(
-      "json",
-      rakutenSyncBodySchema,
-      validationHook("INVALID_REQUEST", "Rakuten sync options are invalid."),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "rakuten", overrides);
-    },
-  );
-
-  api.post("/connectors/kgibank/captcha", async (c) => {
-    try {
-      return c.json(await prepareConnectorChallenge(c.env, "kgibank"));
-    } catch (error) {
-      if (error instanceof SyncAlreadyRunningError) {
-        return jsonError(
-          "SYNC_ALREADY_RUNNING",
-          "凱基銀行已有驗證或同步作業正在進行。",
-          409,
-        );
-      }
-      if (error instanceof BrowserRunCapacityError)
-        return browserRunBusyResponse(error);
-      if (error instanceof KgibankBrowserCapacityError) {
-        const response = jsonError("KGIBANK_BROWSER_BUSY", error.message, 429);
-        response.headers.set("Retry-After", String(error.retryAfterSeconds));
-        return response;
-      }
-      if (
-        error instanceof NeedsUserActionError ||
-        error instanceof KgibankVerificationRequiredError
-      ) {
-        return jsonError("USER_ACTION_REQUIRED", error.message, 400);
-      }
-      return jsonError("KGIBANK_CAPTCHA_FAILED", safeErrorMessage(error), 502);
-    }
-  });
-
-  api.post(
-    "/connectors/kgibank/sync",
-    zValidator(
-      "json",
-      kgibankSyncBodySchema,
-      validationHook("INVALID_REQUEST", "KGI Bank sync options are invalid."),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "kgibank", overrides);
-    },
-  );
-
-  api.post("/connectors/nextbank/captcha", async (c) => {
-    try {
-      return c.json(await prepareConnectorChallenge(c.env, "nextbank"));
-    } catch (error) {
-      if (error instanceof SyncAlreadyRunningError)
-        return jsonError(
-          "SYNC_ALREADY_RUNNING",
-          "將來銀行已有作業進行中。",
-          409,
-        );
-      if (error instanceof NeedsUserActionError)
-        return jsonError("USER_ACTION_REQUIRED", error.message, 400);
-      return jsonError("NEXTBANK_CAPTCHA_FAILED", safeErrorMessage(error), 502);
-    }
-  });
-  api.post(
-    "/connectors/nextbank/sync",
-    zValidator(
-      "json",
-      z.object({
-        captcha: z
-          .string()
-          .regex(/^[A-Za-z0-9]{1,5}$/)
-          .optional(),
-      }),
-      validationHook("INVALID_REQUEST", "將來銀行驗證碼格式不符。"),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "nextbank", overrides);
-    },
-  );
-
-  api.post("/connectors/obank/captcha", async (c) => {
-    try {
-      return c.json(await prepareConnectorChallenge(c.env, "obank"));
-    } catch (error) {
-      if (error instanceof SyncAlreadyRunningError) {
-        return jsonError(
-          "SYNC_ALREADY_RUNNING",
-          "王道銀行已有驗證或同步作業正在進行。",
-          409,
-        );
-      }
-      if (error instanceof NeedsUserActionError) {
-        return jsonError("USER_ACTION_REQUIRED", error.message, 400);
-      }
-      if (
-        error instanceof ObankConnectionError ||
-        error instanceof ObankProtocolError
-      ) {
-        return jsonError("OBANK_CONNECTION_FAILED", error.message, 502);
-      }
-      return jsonError("OBANK_CAPTCHA_FAILED", safeErrorMessage(error), 502);
-    }
-  });
-
-  api.post(
-    "/connectors/obank/sync",
-    zValidator(
-      "json",
-      obankSyncBodySchema,
-      validationHook("INVALID_REQUEST", "O-Bank sync options are invalid."),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "obank", overrides);
-    },
-  );
-
-  api.post("/connectors/firstbank/captcha", async (c) => {
-    try {
-      return c.json(await prepareConnectorChallenge(c.env, "firstbank"));
-    } catch (error) {
-      if (error instanceof SyncAlreadyRunningError) {
-        return jsonError(
-          "SYNC_ALREADY_RUNNING",
-          "第一銀行已有驗證或同步作業正在進行。",
-          409,
-        );
-      }
-      if (error instanceof BrowserRunCapacityError)
-        return browserRunBusyResponse(error);
-      if (error instanceof NeedsUserActionError) {
-        return jsonError("USER_ACTION_REQUIRED", error.message, 400);
-      }
-      if (error instanceof FirstbankBrowserCapacityError) {
-        const response = jsonError(
-          "FIRSTBANK_BROWSER_BUSY",
-          error.message,
-          429,
-        );
-        response.headers.set("Retry-After", String(error.retryAfterSeconds));
-        return response;
-      }
-      if (error instanceof FirstbankConnectionError) {
-        return jsonError("FIRSTBANK_CONNECTION_FAILED", error.message, 502);
-      }
-      if (error instanceof FirstbankVerificationRequiredError) {
-        return jsonError("USER_ACTION_REQUIRED", error.message, 400);
-      }
-      return jsonError(
-        "FIRSTBANK_CAPTCHA_FAILED",
-        safeErrorMessage(error),
-        502,
-      );
-    }
-  });
-
-  api.post(
-    "/connectors/firstbank/sync",
-    zValidator(
-      "json",
-      firstbankSyncBodySchema,
-      validationHook("INVALID_REQUEST", "第一銀行 sync options are invalid."),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "firstbank", overrides);
-    },
-  );
-
-  api.post("/connectors/megabank/captcha", async (c) => {
-    try {
-      return c.json(await prepareConnectorChallenge(c.env, "megabank"));
-    } catch (error) {
-      if (error instanceof SyncAlreadyRunningError) {
-        return jsonError(
-          "SYNC_ALREADY_RUNNING",
-          "兆豐銀行已有驗證或同步作業正在進行。",
-          409,
-        );
-      }
-      if (
-        error instanceof NeedsUserActionError ||
-        error instanceof MegabankVerificationRequiredError
-      ) {
-        return jsonError("USER_ACTION_REQUIRED", error.message, 400);
-      }
-      if (
-        error instanceof MegabankConnectionError ||
-        error instanceof MegabankProtocolError
-      ) {
-        return jsonError("MEGABANK_CONNECTION_FAILED", error.message, 502);
-      }
-      return jsonError("MEGABANK_CAPTCHA_FAILED", safeErrorMessage(error), 502);
-    }
-  });
-
-  api.post(
-    "/connectors/megabank/sync",
-    zValidator(
-      "json",
-      megabankSyncBodySchema,
-      validationHook("INVALID_REQUEST", "兆豐銀行同步選項格式錯誤。"),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "megabank", overrides);
-    },
-  );
-
-  api.post("/connectors/hsbc/captcha", async (c) => {
-    try {
-      return c.json(await prepareConnectorChallenge(c.env, "hsbc"));
-    } catch (error) {
-      if (error instanceof SyncAlreadyRunningError) {
-        return jsonError(
-          "SYNC_ALREADY_RUNNING",
-          "匯豐銀行已有驗證或同步作業正在進行。",
-          409,
-        );
-      }
-      if (error instanceof NeedsUserActionError) {
-        return jsonError("USER_ACTION_REQUIRED", error.message, 400);
-      }
-      if (error instanceof HsbcApiError) {
-        return jsonError(
-          "HSBC_CONNECTION_FAILED",
-          safeErrorMessage(error),
-          502,
-        );
-      }
-      return jsonError("HSBC_CAPTCHA_FAILED", safeErrorMessage(error), 502);
-    }
-  });
-
-  api.post(
-    "/connectors/hsbc/sync",
-    zValidator(
-      "json",
-      hsbcSyncBodySchema,
-      validationHook("INVALID_REQUEST", "匯豐銀行驗證碼格式不符。"),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "hsbc", overrides);
-    },
-  );
-
-  api.post("/connectors/richart/captcha", async (c) => {
-    try {
-      return c.json(await prepareConnectorChallenge(c.env, "richart"));
-    } catch (error) {
-      if (error instanceof SyncAlreadyRunningError) {
-        return jsonError(
-          "SYNC_ALREADY_RUNNING",
-          "Richart 已有驗證或同步作業正在進行。",
-          409,
-        );
-      }
-      if (error instanceof NeedsUserActionError) {
-        return jsonError("USER_ACTION_REQUIRED", error.message, 400);
-      }
-      if (error instanceof RichartApiError) {
-        return jsonError(
-          "RICHART_CONNECTION_FAILED",
-          safeErrorMessage(error),
-          502,
-        );
-      }
-      return jsonError("RICHART_CAPTCHA_FAILED", safeErrorMessage(error), 502);
-    }
-  });
-
-  api.post(
-    "/connectors/richart/sync",
-    zValidator(
-      "json",
-      richartSyncBodySchema,
-      validationHook("INVALID_REQUEST", "Richart 檢核碼須為 4-5 位數字。"),
-    ),
-    async (c) => {
-      const overrides = c.req.valid("json");
-      return manualSyncResponse(c, "richart", overrides);
-    },
-  );
+    api.post(
+      path,
+      zValidator(
+        "json",
+        body.schema,
+        validationHook("INVALID_REQUEST", body.invalidMessage),
+      ),
+      (c) => manualSyncResponse(c, connectorId, c.req.valid("json")),
+    );
+  }
 }
 
 async function queuedTdccSyncResponse(
@@ -835,17 +313,48 @@ async function syncRouteResponse(
   try {
     return c.json(await result);
   } catch (error) {
-    const { status, code, message, retryAfterSeconds } =
-      classifySyncError(error);
-    const response = jsonError(code, message, status);
-    if (retryAfterSeconds !== undefined)
-      response.headers.set("Retry-After", String(retryAfterSeconds));
-    return response;
+    return classifiedErrorResponse(classifySyncError(error));
   }
 }
 
-function browserRunBusyResponse(error: BrowserRunCapacityError) {
-  const response = jsonError("BROWSER_BUSY", safeErrorMessage(error), 429);
-  response.headers.set("Retry-After", String(error.retryAfterSeconds));
+/**
+ * 準備驗證碼的錯誤沿用同步錯誤分類；錯誤未宣告代碼時，
+ * 回傳 registry 為該來源設定的驗證碼失敗代碼。
+ */
+async function challengeRouteResponse(
+  c: Context<AppBindings>,
+  connectorId: ConnectorId,
+) {
+  try {
+    return c.json(await prepareConnectorChallenge(c.env, connectorId));
+  } catch (error) {
+    if (error instanceof SyncAlreadyRunningError)
+      return jsonError(
+        "SYNC_ALREADY_RUNNING",
+        `${connectorCatalog[connectorId].title}已有驗證或同步作業正在進行。`,
+        409,
+      );
+    const classified = classifySyncError(error);
+    return classifiedErrorResponse(
+      classified.code === "SYNC_FAILED"
+        ? {
+            ...classified,
+            status: 502,
+            code: challengeFailureCode(connectorId),
+          }
+        : classified,
+    );
+  }
+}
+
+function classifiedErrorResponse({
+  status,
+  code,
+  message,
+  retryAfterSeconds,
+}: ClassifiedSyncError) {
+  const response = jsonError(code, message, status);
+  if (retryAfterSeconds !== undefined)
+    response.headers.set("Retry-After", String(retryAfterSeconds));
   return response;
 }

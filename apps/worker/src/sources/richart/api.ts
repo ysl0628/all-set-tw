@@ -1,5 +1,6 @@
 import { BANK_SYNC_MONTHS } from "../sync-window";
 import { createRichartE2eeKeyPair, richartE2eeEncrypt } from "./e2ee";
+import type { SourceSyncError, SourceSyncErrorSource } from "../sync-error";
 
 // 依 2026-10-04 公開的 Richart 網銀（richart.tw/WebBank）Angular bundle 整理；
 // 這是網銀內部 API，不是公開的開發者 API。所有查詢皆為唯讀。
@@ -26,7 +27,7 @@ export type RichartErrorKind =
   | "transport"
   | "protocol";
 
-export class RichartApiError extends Error {
+export class RichartApiError extends Error implements SourceSyncErrorSource {
   constructor(
     readonly kind: RichartErrorKind,
     readonly operation?: string,
@@ -35,6 +36,10 @@ export class RichartApiError extends Error {
   ) {
     super(`Richart API：${kind}`);
     this.name = "RichartApiError";
+  }
+
+  toSyncError(): SourceSyncError {
+    return { status: 502, code: "RICHART_CONNECTION_FAILED" };
   }
 }
 

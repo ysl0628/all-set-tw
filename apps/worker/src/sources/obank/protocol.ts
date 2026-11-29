@@ -1,3 +1,4 @@
+import { depositAccountName } from "../deposit-account-name";
 import type {
   BankAccount,
   BankBalanceSnapshot,
@@ -80,13 +81,16 @@ export function parseObankData(
   const bankAccounts: ObankData["bankAccounts"] = accounts.map((account) => ({
     sourceId: account.sourceId,
     institutionName: "王道銀行",
-    accountName:
+    accountName: depositAccountName(
+      account.name,
+      account.last4,
       account.name ||
-      (account.last5
-        ? `${account.type === "time_deposit" ? "定存" : "存款"}末五碼 ${account.last5}`
-        : account.type === "time_deposit"
-          ? "王道銀行定存"
-          : "王道銀行存款帳戶"),
+        (account.last5
+          ? `${account.type === "time_deposit" ? "定存" : "存款"}末五碼 ${account.last5}`
+          : account.type === "time_deposit"
+            ? "王道銀行定存"
+            : "王道銀行存款帳戶"),
+    ),
     accountType: account.type,
     openedDate: account.openedDate,
     maturityDate: account.maturityDate,
@@ -187,9 +191,11 @@ function parseDemandDepositAccounts(payload: unknown): ParsedAccount[] {
           externalId,
           last4: digits.slice(-4) || undefined,
           last5: digits.slice(-5) || undefined,
+          // 帳戶層名稱可能帶完整帳號；與群組名稱一樣先移除，再交給顯示名稱組合。
           name:
-            firstString(item, ["aliasName", "accountName", "productName"]) ||
-            stripAccountNumber(groupName),
+            stripAccountNumber(
+              firstString(item, ["aliasName", "accountName", "productName"]),
+            ) || stripAccountNumber(groupName),
           type: "savings" as const,
           currency,
           balance,
@@ -269,12 +275,14 @@ function parseTimeDepositAccount(detail: JsonRecord): ParsedAccount[] {
       last4: digits.slice(-4) || undefined,
       last5: digits.slice(-5) || undefined,
       name:
-        firstString(detail, [
-          "productName",
-          "depositName",
-          "accountName",
-          "displayProductType",
-        ]) || "王道銀行定存",
+        stripAccountNumber(
+          firstString(detail, [
+            "productName",
+            "depositName",
+            "accountName",
+            "displayProductType",
+          ]),
+        ) || "王道銀行定存",
       type: "time_deposit" as const,
       openedDate: normalizeDate(firstString(detail, ["contractDate"])),
       maturityDate: normalizeDate(firstString(detail, ["maturityDate"])),
@@ -402,6 +410,11 @@ function accountSourceId(
   return `bank:obank:${type}:${last4 || "unknown"}:${stableHash(externalId)}:${currency}`;
 }
 
+/** 王道存款 sourceId（`bank:obank:<類型>:<末四碼>:<識別雜湊>:<幣別>`）多一段帳戶類型，末四碼位於第四段。 */
+export function obankDepositAccountFromSourceId(sourceId: string) {
+  return sourceId.split(":")[3] ?? "";
+}
+
 function sanitizeAccount(account: ParsedAccount) {
   return {
     bankCode: "048",
@@ -484,7 +497,7 @@ function normalizeCurrency(value: string) {
 }
 
 function normalizeDate(value: string) {
-  const match = value.match(/(\d{2,4})[/.\-](\d{1,2})[/.\-](\d{1,2})/);
+  const match = value.match(/(\d{2,4})[/.-](\d{1,2})[/.-](\d{1,2})/);
   if (!match) return undefined;
   const rawYear = Number(match[1]);
   const year = rawYear < 1911 ? rawYear + 1911 : rawYear;

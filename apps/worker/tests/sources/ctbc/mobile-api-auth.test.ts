@@ -20,7 +20,10 @@ const privateFields = {
   unknownField: privateValue,
 };
 
-function bankApi(loginResponses: Response[]) {
+function bankApi(
+  loginResponses: Response[],
+  foreignResponse?: (resource: string) => Response,
+) {
   const responses = [
     Response.json({ access_token: "private-oauth-token" }),
     Response.json({ statusCode: "0000" }),
@@ -31,7 +34,26 @@ function bankApi(loginResponses: Response[]) {
     }),
     ...loginResponses,
   ];
-  const fetcher: CtbcFetch = vi.fn(async () => {
+  const fetcher: CtbcFetch = vi.fn(async (_input, init) => {
+    const resource = JSON.parse(String(init?.body || "{}")).resource;
+    if (foreignResponse && resource?.startsWith("/twrbm-fx/"))
+      return foreignResponse(resource);
+    // Synthetic no-loan response, independent of login/logout fixtures.
+    if (String(init?.body).includes('"/twrbm-invest/qu010/010"'))
+      return Response.json({
+        code: "0000",
+        rsData: { ebLoanAcctSummaryP: [], ebLoanAcctSummaryH: [] },
+      });
+    // Synthetic no-FX-account response, independent of login/logout fixtures.
+    if (String(init?.body).includes('"/twrbm-fx/qu001/010"'))
+      return Response.json({
+        code: "0000",
+        rsData: {
+          fxAcctSummaryResponse: {
+            demDepBalSummaryResponse: { rspCode: "9002", infoList: [] },
+          },
+        },
+      });
     const response = responses.shift();
     if (!response) throw new Error("Unexpected bank request");
     return response;
@@ -78,7 +100,7 @@ function expectPrivateValuesAbsent(logged: string) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("中信登入診斷的憑證保護", () => {
-  it("依公開 App 5.2.26 協定送出加密登入，無待驗證訊號時完成同步", async () => {
+  it("依公開 App 5.2.30 協定送出加密登入，無待驗證訊號時完成同步", async () => {
     const fetcher = bankApi([
       loginResponse({ code: "0000", rsData: { isTwoStageLogin: false } }),
       Response.json({
@@ -105,11 +127,11 @@ describe("中信登入診斷的憑證保護", () => {
     const request = JSON.parse(String(loginInit?.body));
     expect(request).toMatchObject({
       resource: "/twrbm-general/ot001/010",
-      appVer: "5.2.26",
-      webVer: "(0812)",
+      appVer: "5.2.30",
+      webVer: "(1117)",
       rqData: {
         loginType: "PW",
-        version: "5.2.26",
+        version: "5.2.30",
         twoStageVerify: true,
         userAgent: expect.stringContaining("Android 15; Pixel 8"),
         checkDeviceShare: "Y",
@@ -124,7 +146,7 @@ describe("中信登入診斷的憑證保護", () => {
     }
     expect(String(loginInit?.body)).not.toContain(credentials.account);
     expect(String(loginInit?.body)).not.toContain(credentials.password);
-    expect(calls).toHaveLength(7);
+    expect(calls).toHaveLength(9);
     expect(JSON.parse(String(calls.at(-1)?.[1]?.body)).resource).toBe(
       "/twrbm-general/ot002/010",
     );
@@ -187,6 +209,7 @@ describe("中信登入診斷的憑證保護", () => {
         twoStage: false,
         verificationRequired: false,
       },
+      passwordChange: { forcePwdChange: null, remindPwdChange: null },
     });
     expect(logged).not.toContain("<p>");
     expect(logged).not.toContain("更新至最新版本");
@@ -226,7 +249,7 @@ describe("中信登入診斷的憑證保護", () => {
         .mock.calls.slice(3)
         .map(([, init]) => JSON.parse(String(init?.body)));
       expect(initial.rqData).toMatchObject({
-        version: "5.2.26",
+        version: "5.2.30",
         twoStageVerify: true,
         checkDeviceShare: "Y",
       });
@@ -331,6 +354,8 @@ describe("中信登入診斷的憑證保護", () => {
       "/twrbm-general/ot001/010",
       "/twrbm-deposit/qu001/010",
       "/twrbm-card/qu002/010",
+      "/twrbm-fx/qu001/010",
+      "/twrbm-invest/qu010/010",
       "/twrbm-general/ot002/010",
     ]);
     expect(new Set(requests.map((request) => request.deviceIxd))).toEqual(
@@ -488,6 +513,8 @@ describe("中信登入診斷的憑證保護", () => {
         "/twrbm-general/ot001/010",
         "/twrbm-deposit/qu001/010",
         "/twrbm-card/qu002/010",
+        "/twrbm-fx/qu001/010",
+        "/twrbm-invest/qu010/010",
         "/twrbm-general/ot002/010",
       ]);
       expect(requests[2].rqData).toEqual({
@@ -552,10 +579,15 @@ describe("中信登入診斷的憑證保護", () => {
   );
 
   it("要求換密碼時不查帳，結束登入並回傳安全的人工處理提示", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
     const fetcher = bankApi([
       loginResponse({
         code: "0000",
-        rsData: { ...privateFields, forcePwdChange: "Y" },
+        rsData: {
+          ...privateFields,
+          forcePwdChange: "Y",
+          remindPwdChange: privateValue,
+        },
       }),
       Response.json({ code: "0000" }),
     ]);
@@ -575,6 +607,13 @@ describe("中信登入診斷的憑證保護", () => {
       "/twrbm-general/ot002/010",
     ]);
     expectPrivateValuesAbsent(String(failure));
+    const logged = log.mock.calls.flat().join("\n");
+    expect(JSON.parse(logged)).toEqual({
+      event: "ctbc_login_password_change",
+      forcePwdChange: "Y",
+      remindPwdChange: "string",
+    });
+    expectPrivateValuesAbsent(logged);
   });
 
   it.each([
@@ -704,4 +743,245 @@ describe("中信登入診斷的憑證保護", () => {
       expectPrivateValuesAbsent(logged);
     },
   );
+});
+
+describe("只有信用卡的使用者", () => {
+  it("存款總覽回 SVC 9993 時視為無存款，繼續同步信用卡且不外洩銀行訊息", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const fetcher = bankApi([
+      loginResponse({ code: "0000", rsData: { isTwoStageLogin: false } }),
+      Response.json({
+        sys: "SVC",
+        code: "9993",
+        message: privateValue,
+        rsData: privateFields,
+      }),
+      Response.json({
+        code: "0000",
+        rsData: { cardDataList: [], billData: {} },
+      }),
+      Response.json({ code: "0000" }),
+    ]);
+
+    await expect(
+      createCtbcConnector(fetcher).sync(credentials),
+    ).resolves.toMatchObject({
+      bankAccounts: [],
+      bankBalanceSnapshots: [],
+      bankTransactions: [],
+    });
+
+    const resources = vi
+      .mocked(fetcher)
+      .mock.calls.slice(3)
+      .map(([, init]) => JSON.parse(String(init?.body)).resource);
+    expect(resources.slice(0, 3)).toEqual([
+      "/twrbm-general/ot001/010",
+      "/twrbm-deposit/qu001/010",
+      "/twrbm-card/qu002/010",
+    ]);
+    expect(resources.at(-1)).toBe("/twrbm-general/ot002/010");
+    expect(warn).toHaveBeenCalledWith(
+      "[ctbc] deposit_overview_empty: no TWD deposit account",
+    );
+    expectPrivateValuesAbsent(warn.mock.calls.flat().join("\n"));
+  });
+
+  it.each([
+    { sys: "SVC", code: "9994" },
+    { sys: "ESB", code: "9993" },
+  ])("存款總覽其他錯誤 $sys $code 仍視為失敗", async (failure) => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const fetcher = bankApi([
+      loginResponse({ code: "0000", rsData: { isTwoStageLogin: false } }),
+      Response.json({ ...failure, message: privateValue }),
+      Response.json({ code: "0000" }),
+    ]);
+
+    await expect(
+      createCtbcConnector(fetcher).sync(credentials),
+    ).rejects.toThrow();
+    const resources = vi
+      .mocked(fetcher)
+      .mock.calls.slice(3)
+      .map(([, init]) => JSON.parse(String(init?.body)).resource);
+    expect(resources).not.toContain("/twrbm-card/qu002/010");
+  });
+});
+
+describe("沒有信用卡的使用者", () => {
+  function depositResponses() {
+    return [
+      Response.json({
+        code: "0000",
+        rsData: {
+          twdAcctSummaryResponse: {
+            demDepBalSummaryResponse: {
+              infoList: [{ accountId: "123456789012", balance: 100.25 }],
+            },
+          },
+        },
+      }),
+      Response.json({ code: "0000", rsData: {} }),
+      ...Array.from({ length: 3 }, () =>
+        Response.json({ code: "0000", rsData: { detailList: [] } }),
+      ),
+    ];
+  }
+
+  function cardResources(fetcher: CtbcFetch) {
+    return vi
+      .mocked(fetcher)
+      .mock.calls.slice(3)
+      .map(([, init]) => JSON.parse(String(init?.body)).resource)
+      .filter((resource) => String(resource).startsWith("/twrbm-card/"));
+  }
+
+  it("登入回應 haveCC 為 0 時不查詢信用卡，照常回傳存款", async () => {
+    const fetcher = bankApi([
+      loginResponse({
+        code: "0000",
+        rsData: { isTwoStageLogin: false, haveCC: "0" },
+      }),
+      ...depositResponses(),
+      Response.json({ code: "0000" }),
+    ]);
+
+    const result = await createCtbcConnector(fetcher).sync(credentials);
+
+    expect(result.bankAccounts).toHaveLength(1);
+    expect(cardResources(fetcher)).toEqual([]);
+  });
+
+  it("帳單查詢回 SVC 9902 時視為無卡，略過其餘信用卡查詢並回傳存款", async () => {
+    const fetcher = bankApi([
+      loginResponse({ code: "0000", rsData: { isTwoStageLogin: false } }),
+      ...depositResponses(),
+      Response.json({ sys: "SVC", code: "9902", message: privateValue }),
+      Response.json({ code: "0000" }),
+    ]);
+
+    const result = await createCtbcConnector(fetcher).sync(credentials);
+
+    expect(result.bankAccounts).toHaveLength(1);
+    expect(cardResources(fetcher)).toEqual(["/twrbm-card/qu002/010"]);
+  });
+
+  it("登入回應 haveCC 為 1 時，帳單查詢回 SVC 9902 仍視為失敗", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const fetcher = bankApi([
+      loginResponse({
+        code: "0000",
+        rsData: { isTwoStageLogin: false, haveCC: "1" },
+      }),
+      ...depositResponses(),
+      Response.json({ sys: "SVC", code: "9902", message: privateValue }),
+      Response.json({ code: "0000" }),
+    ]);
+
+    await expect(
+      createCtbcConnector(fetcher).sync(credentials),
+    ).rejects.toMatchObject({ message: "中國信託資料同步暫時無法完成。" });
+    expect(cardResources(fetcher)).toEqual(["/twrbm-card/qu002/010"]);
+  });
+});
+
+describe("外幣查詢的重新驗證與失敗隔離", () => {
+  const stages = [
+    "/twrbm-fx/qu001/010",
+    "/twrbm-fx/qu002/010",
+    "/twrbm-fx/qu002/011",
+  ];
+  const account = {
+    accountId: "987654321000",
+    curCode: "USD",
+    currentBal: "123.45",
+    avialBal: "123.45",
+  };
+
+  for (const verificationRequired of [true, false]) {
+    it.each(stages)(
+      `%s ${verificationRequired ? "要求驗證時回傳人工處理錯誤" : "一般失敗仍略過外幣"}，登出且不外洩資料`,
+      async (failedResource) => {
+        const warn = vi
+          .spyOn(console, "warn")
+          .mockImplementation(() => undefined);
+        const fetcher = bankApi(
+          [
+            loginResponse({ code: "0000", rsData: { isTwoStageLogin: false } }),
+            Response.json({ code: "0000", rsData: {} }),
+            Response.json({
+              code: "0000",
+              rsData: { cardDataList: [], billData: {} },
+            }),
+            Response.json({ code: "0000" }),
+          ],
+          (resource) => {
+            if (resource === failedResource) {
+              return Response.json({
+                code: verificationRequired ? "0000" : "8888",
+                message: privateValue,
+                rsData: {
+                  ...privateFields,
+                  ...(verificationRequired ? { needOTP: true } : {}),
+                },
+              });
+            }
+            return Response.json({
+              code: "0000",
+              rsData:
+                resource === stages[0]
+                  ? {
+                      fxAcctSummaryResponse: {
+                        demDepBalSummaryResponse: {
+                          rspCode: "0000",
+                          infoList: [account],
+                        },
+                      },
+                    }
+                  : { infoList: [account] },
+            });
+          },
+        );
+        const result = createCtbcConnector(fetcher).sync(credentials);
+        if (verificationRequired) {
+          await expect(result).rejects.toMatchObject({
+            name: "CtbcVerificationRequiredError",
+            message: "中國信託登入需要重新驗證，請先至官方 App 完成驗證。",
+          });
+          expect(warn).not.toHaveBeenCalled();
+        } else {
+          await expect(result).resolves.toMatchObject({
+            bankAccounts: [],
+            bankBalanceSnapshots: [],
+            bankTransactions: [],
+          });
+          expect(warn.mock.calls).toEqual([
+            [
+              "[ctbc] foreign_deposits_skipped: foreign deposit sync incomplete; previous foreign data retained",
+            ],
+          ]);
+        }
+        const resources = vi
+          .mocked(fetcher)
+          .mock.calls.slice(3)
+          .map(([, init]) => JSON.parse(String(init?.body)).resource);
+        expect(resources).toEqual([
+          "/twrbm-general/ot001/010",
+          "/twrbm-deposit/qu001/010",
+          "/twrbm-card/qu002/010",
+          ...stages.slice(0, stages.indexOf(failedResource) + 1),
+          // Verification aborts the sync before the supplementary loan query.
+          ...(verificationRequired ? [] : ["/twrbm-invest/qu010/010"]),
+          "/twrbm-general/ot002/010",
+        ]);
+        const logged = warn.mock.calls.flat().join("\n");
+        expectPrivateValuesAbsent(logged);
+        expect(logged).not.toContain(account.accountId);
+        expect(logged).not.toContain(account.currentBal);
+      },
+    );
+  }
 });

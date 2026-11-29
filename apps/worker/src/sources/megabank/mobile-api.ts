@@ -1,3 +1,4 @@
+import type { SourceSyncError, SourceSyncErrorSource } from "../sync-error";
 import type { SyncResult } from "../types";
 import { reportSyncProgress } from "../sync-progress";
 
@@ -16,6 +17,10 @@ import {
   detailVersion,
 } from "./app-settings";
 import { BANK_SYNC_MONTHS } from "../sync-window";
+import {
+  CaptchaUnreadableError,
+  runAutoCaptchaAttempts,
+} from "../captcha-retry";
 
 const ROOT = "https://mobile.megabank.com.tw/ixtein";
 const REQUEST_TIMEOUT_MS = 45_000;
@@ -83,10 +88,24 @@ export type MegabankCaptchaChallenge = {
   device: MegabankDevice;
 };
 
-export class MegabankVerificationRequiredError extends Error {
+export class MegabankVerificationRequiredError
+  extends Error
+  implements SourceSyncErrorSource
+{
   constructor(message: string) {
     super(message);
     this.name = "MegabankVerificationRequiredError";
+  }
+
+  toSyncError(): SourceSyncError {
+    return { status: 400, code: "USER_ACTION_REQUIRED", needsUserAction: true };
+  }
+}
+/** 銀行回覆圖形驗證碼錯誤（0113）；自動同步可換新驗證碼重試。 */
+export class MegabankCaptchaRejectedError extends MegabankVerificationRequiredError {
+  constructor(message = "兆豐銀行圖形驗證碼錯誤，請重新取得驗證碼。") {
+    super(message);
+    this.name = "MegabankCaptchaRejectedError";
   }
 }
 /**
@@ -104,6 +123,14 @@ export class MegabankOtpRequiredError extends MegabankVerificationRequiredError 
     super(message);
     this.name = "MegabankOtpRequiredError";
   }
+
+  toSyncError(): SourceSyncError {
+    return {
+      status: 400,
+      code: "MEGABANK_SMS_OTP_REQUIRED",
+      needsUserAction: true,
+    };
+  }
 }
 export class MegabankOtpInvalidError extends MegabankVerificationRequiredError {
   constructor(
@@ -115,14 +142,28 @@ export class MegabankOtpInvalidError extends MegabankVerificationRequiredError {
     super(message);
     this.name = "MegabankOtpInvalidError";
   }
+
+  toSyncError(): SourceSyncError {
+    return { status: 400, code: "MEGABANK_OTP_INVALID", needsUserAction: true };
+  }
 }
-export class MegabankConnectionError extends Error {
+export class MegabankConnectionError
+  extends Error
+  implements SourceSyncErrorSource
+{
   constructor(message = "兆豐銀行服務暫時無法連線。") {
     super(message);
     this.name = "MegabankConnectionError";
   }
+
+  toSyncError(): SourceSyncError {
+    return { status: 502, code: "MEGABANK_CONNECTION_FAILED" };
+  }
 }
-export class MegabankProtocolError extends Error {
+export class MegabankProtocolError
+  extends Error
+  implements SourceSyncErrorSource
+{
   constructor(
     message = "兆豐銀行回應格式已變更。",
     readonly code?: string,
@@ -130,6 +171,10 @@ export class MegabankProtocolError extends Error {
   ) {
     super(message);
     this.name = "MegabankProtocolError";
+  }
+
+  toSyncError(): SourceSyncError {
+    return { status: 502, code: "MEGABANK_CONNECTION_FAILED" };
   }
 }
 
@@ -238,78 +283,97 @@ export function createMegabankConnector(
       const pendingWasAuthenticated =
         pending?.session.isAuthenticated() ?? false;
       if (pendingWasAuthenticated) await pending?.session.logout();
-      let session: MegabankSession;
-      let captcha = config.captcha;
       if (pending?.active && !pendingWasAuthenticated) {
-        session = pending.session;
-        await options.onDevice?.(session.device(), "pending_session");
-      } else {
-        const challenge = await prepareMegabankCaptcha(
-          config,
-          fetcher,
-          options,
-        );
-        if (!recognizeCaptcha) {
+        await options.onDevice?.(pending.session.device(), "pending_session");
+        const captcha = config.captcha;
+        if (!captcha || !/^\d{5}$/.test(captcha)) {
           throw new MegabankVerificationRequiredError(
-            "兆豐銀行同步需要先完成圖形驗證。",
+            "請輸入兆豐銀行圖片中的五位數字驗證碼。",
           );
         }
-        captcha = await recognizeCaptcha(
-          challenge.imageBytes,
-          challenge.contentType,
-        );
-        session = MegabankSession.deserialize(
-          challenge.pendingSession,
-          fetcher,
-          options.onDiagnostic,
-        );
+        return loginAndFetch(pending.session, captcha);
       }
-      if (!captcha || !/^\d{5}$/.test(captcha)) {
+      if (!recognizeCaptcha) {
         throw new MegabankVerificationRequiredError(
-          "請輸入兆豐銀行圖片中的五位數字驗證碼。",
+          "兆豐銀行同步需要先完成圖形驗證。",
         );
       }
-      let keepSession = false;
-      try {
-        const gate = await session.login(credentials, captcha);
-        if (gate.requiresTwoFactor) {
-          throw new MegabankVerificationRequiredError(
-            "兆豐銀行要求雙重驗證，連接器尚未支援，請改用官方 App 查詢。",
+      return runAutoCaptchaAttempts(
+        async () => {
+          const challenge = await prepareMegabankCaptcha(
+            config,
+            fetcher,
+            options,
           );
-        }
+          const captcha = await recognizeCaptcha(
+            challenge.imageBytes,
+            challenge.contentType,
+          );
+          if (!/^\d{5}$/.test(captcha)) throw new CaptchaUnreadableError();
+          return loginAndFetch(
+            MegabankSession.deserialize(
+              challenge.pendingSession,
+              fetcher,
+              options.onDiagnostic,
+            ),
+            captcha,
+          );
+        },
+        {
+          connectorId: "megabank",
+          connectorName: "兆豐銀行",
+          isCaptchaRejected: (error) =>
+            error instanceof MegabankCaptchaRejectedError,
+          exhausted: (message) =>
+            new MegabankVerificationRequiredError(message),
+        },
+      );
+
+      async function loginAndFetch(session: MegabankSession, captcha: string) {
+        let keepSession = false;
         try {
-          return await fetchMegabankData(session);
-        } catch (error) {
-          // 異地旗標不一定限制查帳；只有實際權限不足且符合異地驗證條件時才要求簡訊。
-          if (
-            !(error instanceof MegabankProtocolError) ||
-            error.code !== "SYS014" ||
-            !gate.highIpFar
-          ) {
-            throw error;
+          const gate = await session.login(credentials, captcha);
+          if (gate.requiresTwoFactor) {
+            throw new MegabankVerificationRequiredError(
+              "兆豐銀行要求雙重驗證，連接器尚未支援，請改用官方 App 查詢。",
+            );
           }
-          options.onDiagnostic?.({
-            event: "megabank_sms_gate",
-            resource: error.resource ?? "unknown",
-            code: "SYS014",
-            action: options.allowOtpRequest ? "request_sms" : "manual_required",
-          });
-        }
-        if (!options.allowOtpRequest) {
-          throw new MegabankVerificationRequiredError(
-            "兆豐銀行查詢權限不足，且登入回報異地驗證；請改用手動同步完成簡訊驗證。",
+          try {
+            return await fetchMegabankData(session);
+          } catch (error) {
+            // 異地旗標不一定限制查帳；只有實際權限不足且符合異地驗證條件時才要求簡訊。
+            if (
+              !(error instanceof MegabankProtocolError) ||
+              error.code !== "SYS014" ||
+              !gate.highIpFar
+            ) {
+              throw error;
+            }
+            options.onDiagnostic?.({
+              event: "megabank_sms_gate",
+              resource: error.resource ?? "unknown",
+              code: "SYS014",
+              action: options.allowOtpRequest
+                ? "request_sms"
+                : "manual_required",
+            });
+          }
+          if (!options.allowOtpRequest) {
+            throw new MegabankVerificationRequiredError(
+              "兆豐銀行查詢權限不足，且登入回報異地驗證；請改用手動同步完成簡訊驗證。",
+            );
+          }
+          const checkCode = await session.requestVerifyCode("sms");
+          keepSession = true;
+          throw new MegabankOtpRequiredError(
+            `兆豐銀行已寄出簡訊驗證碼${checkCode ? `（簡訊檢核碼 ${checkCode}）` : ""}，請於三分鐘內輸入。`,
+            session.serialize(),
+            new Date(Date.now() + OTP_SESSION_TTL_MS).toISOString(),
+            session.device(),
           );
+        } finally {
+          if (!keepSession) await session.logout();
         }
-        const checkCode = await session.requestVerifyCode("sms");
-        keepSession = true;
-        throw new MegabankOtpRequiredError(
-          `兆豐銀行已寄出簡訊驗證碼${checkCode ? `（簡訊檢核碼 ${checkCode}）` : ""}，請於三分鐘內輸入。`,
-          session.serialize(),
-          new Date(Date.now() + OTP_SESSION_TTL_MS).toISOString(),
-          session.device(),
-        );
-      } finally {
-        if (!keepSession) await session.logout();
       }
     },
   };
@@ -423,7 +487,7 @@ async function fetchMegabankData(
   const startDate = localDate(start);
   const endDate = localDate(new Date());
   const cardNumbers = arrayAt(dataAt(cardHome), "cardNumbers");
-  const cardTransactions =
+  const cardTransactionResponse =
     cardNumbers.length > 0
       ? await session.resource(
           "megapmb",
@@ -433,12 +497,27 @@ async function fetchMegabankData(
           "query",
         )
       : { rsData: { detailList: [] } };
-  const cardTransactionData = dataAt(cardTransactions);
-  if (!Array.isArray(cardTransactionData.detailList)) {
+  // 有卡但查詢期間沒有任何消費時，銀行不帶 detailList：可能回 1120（查無資料），
+  // 也可能回 0000 但 rsData 沒有任何清單。兩者都視為 0 筆；帶了其他非空清單才是格式變更。
+  const cardTransactionsEmpty = isEmptyCardTransactionResponse(
+    cardTransactionResponse,
+  );
+  const hasDetailList = Array.isArray(
+    dataAt(cardTransactionResponse).detailList,
+  );
+  // 沒有 detailList 卻被視為 0 筆的回應一律留下結構診斷，用來確認銀行的實際空回應。
+  if (cardTransactionsEmpty && !hasDetailList) {
+    logCardTransactionShape("treated_as_empty", cardTransactionResponse);
+  }
+  if (!cardTransactionsEmpty && !hasDetailList) {
+    logCardTransactionShape("format_changed", cardTransactionResponse);
     throw new MegabankProtocolError(
       "兆豐信用卡消費明細格式已變更，未更新資料。",
     );
   }
+  const cardTransactions = cardTransactionsEmpty
+    ? { rsData: { detailList: [] } }
+    : cardTransactionResponse;
   const depositTransactions: MegabankPayloads["depositTransactions"] = [];
   const queriedAccounts = new Set<string>();
   for (const item of arrayAt(dataAt(deposits), "depositInfoList")) {
@@ -738,9 +817,7 @@ class MegabankSession {
           : "unknown",
     });
     if (code === "0113") {
-      throw new MegabankVerificationRequiredError(
-        "兆豐銀行圖形驗證碼錯誤，請重新取得驗證碼。",
-      );
+      throw new MegabankCaptchaRejectedError();
     }
     if (code !== "0000") {
       throw new MegabankVerificationRequiredError(
@@ -984,6 +1061,55 @@ function md5(value: string): string {
 function safeBankCode(response: JsonRecord): string {
   const code = stringAt(response, "code");
   return /^[A-Za-z0-9_-]{1,32}$/.test(code) ? code : "unknown";
+}
+/**
+ * 消費查詢沒有可用的 detailList 時，判斷是否為「查詢期間沒有消費」：
+ * 代碼 1120，或 rsData 沒有 detailList 且不含任何非空清單。
+ * rsData 帶著其他非空清單代表欄位改名，仍應視為格式變更。
+ */
+function isEmptyCardTransactionResponse(response: JsonRecord): boolean {
+  if (safeBankCode(response) === "1120") return true;
+  const data = response.rsData;
+  if (data === undefined || data === null || data === "") return true;
+  if (Array.isArray(data)) return data.length === 0;
+  if (!isRecord(data)) return false;
+  const list = data.detailList;
+  if (Array.isArray(list)) return list.length === 0;
+  if (list !== undefined && list !== null && list !== "") return false;
+  return !Object.values(data).some(
+    (value) => Array.isArray(value) && value.length > 0,
+  );
+}
+/** 只記錄回應的欄位名稱與型別，不含任何欄位值。 */
+function logCardTransactionShape(outcome: string, response: JsonRecord): void {
+  const data = response.rsData;
+  const shape = isRecord(data)
+    ? Object.fromEntries(
+        Object.entries(data)
+          .filter(([key]) => /^[A-Za-z0-9_]{1,40}$/.test(key))
+          .slice(0, 30)
+          .map(([key, value]) => [
+            key,
+            Array.isArray(value)
+              ? `array(${value.length})`
+              : value === null
+                ? "null"
+                : typeof value,
+          ]),
+      )
+    : Array.isArray(data)
+      ? `array(${data.length})`
+      : data === null
+        ? "null"
+        : typeof data;
+  console.warn(
+    JSON.stringify({
+      event: "megabank_card_transactions_shape",
+      outcome,
+      code: safeBankCode(response),
+      shape,
+    }),
+  );
 }
 function dataAt(value: unknown): JsonRecord {
   return isRecord(value) && isRecord(value.rsData) ? value.rsData : {};

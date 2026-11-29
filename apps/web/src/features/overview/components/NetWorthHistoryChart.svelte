@@ -7,6 +7,7 @@
     TrendingUp,
   } from "@lucide/svelte";
   import { Area, LineChart, Spline } from "layerchart";
+  import { taipeiDateKey } from "@taiwan-fin-hub/shared";
   import TabsList from "@/shared/ui/TabsList.svelte";
   import TabsTrigger from "@/shared/ui/TabsTrigger.svelte";
   import {
@@ -23,9 +24,11 @@
     buildNetWorthChartData,
     getNetWorthComparison,
     getAvailableNetWorthAssets,
+    getStockUnrealizedPnl,
     NET_WORTH_COMPARISON_PERIODS,
     NET_WORTH_ASSET_SERIES,
     NET_WORTH_DEFAULT_ASSETS,
+    restoreIncludedNetWorthAssets,
     type NetWorthAssetType,
     type NetWorthChartPoint,
     type NetWorthDisplayMode,
@@ -42,14 +45,8 @@
   const uid = $props.id();
   const gradientId = `net-worth-fill-${uid.replace(/:/g, "")}`;
   const storageKey = "taiwan-fin-hub-net-worth-chart-included-assets";
+  const knownStorageKey = "taiwan-fin-hub-net-worth-chart-known-assets";
   const timeframes: NetWorthTimeframe[] = ["1M", "3M", "6M", "1Y", "ALL"];
-  const chartConfig: ChartConfig = {
-    selectedTotal: { label: "淨資產", color: "#3e6f7c" },
-    stock: { label: "股票/ETF", color: "#6574cd" },
-    fund: { label: "基金", color: "#9b6bb0" },
-    deposit: { label: "存款", color: "#3e6f7c" },
-    manual: { label: "其他資產", color: "#b5853f" },
-  };
 
   let includedAssets = $state<NetWorthAssetType[]>([
     ...NET_WORTH_DEFAULT_ASSETS,
@@ -61,6 +58,10 @@
   let comparisonPeriod = $state<NetWorthComparisonPeriod>("day");
 
   const availableAssets = $derived(getAvailableNetWorthAssets(data));
+  /** 沒有歷史資料的資產類型無法納入，直接不顯示篩選選項。 */
+  const assetOptions = $derived(
+    NET_WORTH_ASSET_SERIES.filter(({ key }) => availableAssets.has(key)),
+  );
   const chartData = $derived(
     buildNetWorthChartData(data, includedAssets, timeframe),
   );
@@ -69,6 +70,15 @@
   );
   const firstValue = $derived(chartData[0]?.selectedTotal ?? 0);
   const latestValue = $derived(chartData.at(-1)?.selectedTotal ?? 0);
+  const latestDate = $derived(chartData.at(-1)?.date);
+  /**
+   * 今天寫入的最後一點是同步當下的最新值：券商在開盤前同步時其實是前一交易日的收盤，
+   * 不代表今天收盤，因此標成「目前」而不是日期。
+   */
+  let today = $state(taipeiDateKey(new Date()));
+  const latestIsCurrent = $derived(
+    latestDate !== undefined && latestDate === today,
+  );
   const changeValue = $derived(latestValue - firstValue);
   const changePercent = $derived(
     firstValue === 0 ? 0 : (changeValue / Math.abs(firstValue)) * 100,
@@ -92,12 +102,38 @@
       ? focusedAsset
       : null,
   );
-  const chartSeries = $derived(
-    displayMode === "sum"
+  /** 成本只能與股票市值比較；同時選了存款等其他資產時不顯示。 */
+  const showCost = $derived(
+    selectedSeries.length === 1 &&
+      selectedSeries[0]!.key === "stock" &&
+      chartData.some((point) => point.stockCost !== undefined),
+  );
+  const latestCost = $derived(
+    showCost ? chartData.at(-1)?.stockCost : undefined,
+  );
+  const latestPnl = $derived.by(() => {
+    const point = chartData.at(-1);
+    return showCost && point ? getStockUnrealizedPnl(point) : null;
+  });
+  /** 成本線含美股買進、但美股市值還沒進入走勢的區間；這段的未實現損益不含美股。 */
+  const costIncludesUnvalued = $derived(
+    showCost && chartData.some((point) => (point.stockCostUnvalued ?? 0) > 0),
+  );
+  const chartConfig: ChartConfig = $derived({
+    selectedTotal: { label: showCost ? "市值" : "淨資產", color: "#3e6f7c" },
+    stock: { label: "股票/ETF", color: "#6574cd" },
+    fund: { label: "基金", color: "#9b6bb0" },
+    crypto: { label: "加密貨幣", color: "#c0703a" },
+    deposit: { label: "存款", color: "#3e6f7c" },
+    manual: { label: "其他資產", color: "#b5853f" },
+    stockCost: { label: "投入成本", color: "#c9a227" },
+  });
+  const chartSeries = $derived([
+    ...(displayMode === "sum"
       ? [
           {
             key: "selectedTotal",
-            label: "淨資產",
+            label: showCost ? "市值" : "淨資產",
             value: "selectedTotal",
             color: "var(--color-selectedTotal)",
           },
@@ -107,20 +143,40 @@
           label,
           value: key,
           color: `var(--color-${key})`,
-        })),
-  );
+        }))),
+    ...(showCost
+      ? [
+          {
+            key: "stockCost",
+            label: "投入成本",
+            value: "stockCost",
+            color: "var(--color-stockCost)",
+          },
+        ]
+      : []),
+  ]);
 
   onMount(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem(storageKey) ?? "null");
-      if (!Array.isArray(saved)) return;
-      const valid = saved.filter((value): value is NetWorthAssetType =>
-        ["stock", "fund", "deposit", "manual"].includes(value),
+      const restored = restoreIncludedNetWorthAssets(
+        JSON.parse(localStorage.getItem(storageKey) ?? "null"),
+        JSON.parse(localStorage.getItem(knownStorageKey) ?? "null"),
       );
-      if (valid.length) includedAssets = valid;
+      if (restored) includedAssets = restored;
     } catch {
       /* keep defaults */
     }
+  });
+
+  // 頁面跨過台北午夜仍開著，或隔天從背景恢復時，更新「今天」，讓舊資料改回顯示日期。
+  onMount(() => {
+    const refreshToday = () => (today = taipeiDateKey(new Date()));
+    const timer = setInterval(refreshToday, 60_000);
+    document.addEventListener("visibilitychange", refreshToday);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshToday);
+    };
   });
 
   function toggleAsset(asset: NetWorthAssetType) {
@@ -131,6 +187,26 @@
     if (next.length === 0) return;
     includedAssets = next;
     localStorage.setItem(storageKey, JSON.stringify(next));
+    localStorage.setItem(
+      knownStorageKey,
+      JSON.stringify(NET_WORTH_ASSET_SERIES.map(({ key }) => key)),
+    );
+  }
+
+  function pointLabel(date: string | undefined) {
+    return latestIsCurrent && date === latestDate ? "目前" : formatDate(date);
+  }
+
+  /** 提示框的未實現損益：該日市值減投入成本；美股市值還沒進入走勢時不含美股。 */
+  function pnlFooter(data: unknown) {
+    const result = getStockUnrealizedPnl(data as NetWorthChartPoint);
+    if (!result) return null;
+    const { pnl, percent, excludesUnvalued } = result;
+    return {
+      label: excludesUnvalued ? "未實現損益（不含美股）" : "未實現損益",
+      value: `${pnl > 0 ? "+" : ""}${formatCurrency(pnl)}${percent === null ? "" : `（${pnl > 0 ? "+" : pnl < 0 ? "−" : ""}${Math.abs(percent).toFixed(1)}%）`}`,
+      class: pnl > 0 ? "text-moss" : pnl < 0 ? "text-coral" : "",
+    };
   }
 
   function xValue(point: NetWorthChartPoint) {
@@ -140,6 +216,11 @@
   function formatAxisDate(value: unknown) {
     const date = value instanceof Date ? value : new Date(String(value));
     if (Number.isNaN(date.getTime())) return "";
+    if (
+      latestIsCurrent &&
+      date.getTime() === new Date(`${latestDate}T00:00:00`).getTime()
+    )
+      return "目前";
     return new Intl.DateTimeFormat("zh-TW", {
       month: "numeric",
       day: "numeric",
@@ -151,9 +232,9 @@
   <ChartTooltip
     focusedKey={activeFocus}
     indicator={displayMode === "sum" ? "dot" : "line"}
-    labelFormatter={(value) =>
-      formatDate(value instanceof Date ? value.toISOString() : String(value))}
+    titleFormatter={(point) => pointLabel((point as NetWorthChartPoint).date)}
     valueFormatter={(value) => formatCurrency(Number(value))}
+    footer={showCost ? pnlFooter : undefined}
   />
 {/snippet}
 
@@ -211,12 +292,10 @@
           aria-label="資產類型篩選"
         >
           <span class="text-caption font-medium text-subtle">包含</span>
-          {#each NET_WORTH_ASSET_SERIES as option (option.key)}
+          {#each assetOptions as option (option.key)}
             {@const active = includedAssets.includes(option.key)}
-            {@const available = availableAssets.has(option.key)}
             <button
-              class={`flex items-center gap-1.5 rounded-md px-2 py-2 text-caption font-medium transition ${active && available ? "bg-ink/5 text-ink" : "bg-transparent text-subtle"} ${available ? "hover:bg-ink/5 hover:text-steel" : "cursor-not-allowed opacity-40"}`}
-              disabled={!available}
+              class={`flex items-center gap-1.5 rounded-md px-2 py-2 text-caption font-medium transition hover:bg-ink/5 hover:text-steel ${active ? "bg-ink/5 text-ink" : "bg-transparent text-subtle"}`}
               aria-pressed={active}
               onclick={() => toggleAsset(option.key)}
               ><span
@@ -261,9 +340,33 @@
           >
             {formatCurrency(latestValue)}
           </p>
+          {#if latestCost !== undefined && latestPnl}
+            {@const { pnl, percent, excludesUnvalued } = latestPnl}
+            <p class="mt-1 text-caption text-subtle">
+              投入成本 {formatCurrency(latestCost)}　未實現損益{excludesUnvalued
+                ? "（不含美股）"
+                : ""}
+              <span
+                class={`font-semibold tabular-nums ${pnl > 0 ? "text-moss" : pnl < 0 ? "text-coral" : ""}`}
+              >
+                {pnl > 0 ? "+" : ""}{formatCurrency(
+                  pnl,
+                )}{#if percent !== null}（{pnl > 0
+                    ? "+"
+                    : pnl < 0
+                      ? "−"
+                      : ""}{Math.abs(percent).toFixed(1)}%）{/if}
+              </span>
+            </p>
+          {/if}
+          {#if costIncludesUnvalued}
+            <p class="mt-1 text-caption text-subtle">
+              投入成本從美股買進日起計入；美股市值首次同步後才有，之前的未實現損益不含美股。
+            </p>
+          {/if}
         </div>
         <span class="pb-1 text-caption text-subtle">
-          {formatDate(chartData.at(-1)?.date)}
+          {pointLabel(latestDate)}
         </span>
       </div>
       <ChartContainer
@@ -331,7 +434,17 @@
                 stroke-width="2"
                 pointer-events="none"
               />
-            {:else}
+            {/if}
+            {#if showCost}
+              <Spline
+                seriesKey="stockCost"
+                strokeWidth={2}
+                stroke-dasharray="5 4"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            {/if}
+            {#if displayMode !== "sum"}
               {#each selectedSeries as series (series.key)}
                 {@const latest = chartData.at(-1)!}
                 {@const value = latest[series.key]}

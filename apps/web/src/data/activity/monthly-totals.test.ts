@@ -72,11 +72,44 @@ describe("calculateMonthlyActivityTotals", () => {
     expect(
       calculateMonthlyActivityTotals(
         bank,
-        [invoice({ id: "unmatched", amount: 300 })],
+        [
+          invoice({ id: "unmatched", amount: 300 }),
+          // 現金消費的發票提款時已計入，使用者排除後不重複列入支出。
+          invoice({ id: "cash", amount: 80, excludedFromCalculation: true }),
+        ],
         [],
         {},
       ),
     ).toEqual({ income: 10_000, expense: 1_500 });
+  });
+
+  it("已排除的發票配對交易後，改以交易的計算偏好為準", () => {
+    const cardExpense = transaction({
+      id: "card-expense",
+      accountId: "card-1",
+      amount: -1_200,
+    });
+    const matchedInvoice = invoice({
+      id: "matched",
+      amount: 1_200,
+      excludedFromCalculation: true,
+    });
+
+    expect(
+      calculateMonthlyActivityTotals(
+        { accounts: [], transactions: [cardExpense] },
+        [matchedInvoice],
+        [
+          {
+            invoiceId: matchedInvoice.id,
+            decision: "linked",
+            transactionId: cardExpense.id,
+            updatedAt: "2026-07-02T00:00:00.000Z",
+          },
+        ],
+        {},
+      ),
+    ).toEqual({ income: 0, expense: 1_200 });
   });
 
   it("已配對發票不會重複列入支出", () => {
@@ -114,5 +147,47 @@ describe("calculateMonthlyActivityTotals", () => {
         {},
       ),
     ).toEqual({ income: 0, expense: 1_200 });
+
+    // 先刷卡、隔月初才開發票：刷卡屬於上個月，補讀後發票不再計入本月。
+    const earlyCard = { ...cardExpense, postedDate: "2026-06-29" };
+    expect(
+      calculateMonthlyActivityTotals(
+        { accounts: [], transactions: [] },
+        [matchedInvoice],
+        mappings,
+        {},
+        [earlyCard],
+      ),
+    ).toEqual({ income: 0, expense: 0 });
+  });
+
+  it("退費扣減支出，不計入收入", () => {
+    const refund = transaction({
+      id: "refund",
+      accountId: "card-1",
+      amount: 900,
+      classification: {
+        categoryId: "transport",
+        label: "交通",
+        source: "system_rule",
+        refund: true,
+      },
+    });
+
+    expect(
+      calculateMonthlyActivityTotals(
+        {
+          accounts: [],
+          transactions: [
+            transaction({ id: "ticket", accountId: "card-1", amount: -1_000 }),
+            refund,
+            transaction({ id: "salary", amount: 10_000 }),
+          ],
+        },
+        [],
+        [],
+        {},
+      ),
+    ).toEqual({ income: 10_000, expense: 100 });
   });
 });

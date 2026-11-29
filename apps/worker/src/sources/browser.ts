@@ -1,3 +1,4 @@
+import type { SourceSyncError, SourceSyncErrorSource } from "./sync-error";
 import puppeteer, {
   type Browser,
   type Page,
@@ -9,12 +10,10 @@ type SyncBrowserBinding = Parameters<typeof puppeteer.launch>[0] & {
   syncSignal?: AbortSignal;
 };
 
-/**
- * 未經同步包裝的 Browser binding 是 Fetcher RPC stub，讀取任意屬性都會得到
- * stub 而非 undefined；只接受真正的 AbortSignal，避免 AbortSignal.any 型別錯誤。
- */
-function bindingSyncSignal(binding: SyncBrowserBinding) {
-  const signal: unknown = binding.syncSignal;
+function getBrowserSyncSignal(
+  binding: SyncBrowserBinding,
+): AbortSignal | undefined {
+  const signal = binding.syncSignal;
   return signal instanceof AbortSignal ? signal : undefined;
 }
 
@@ -22,7 +21,7 @@ function watchBrowserCancellation(
   browser: Awaited<ReturnType<typeof puppeteer.launch>>,
   binding: SyncBrowserBinding,
 ) {
-  const signal = bindingSyncSignal(binding);
+  const signal = getBrowserSyncSignal(binding);
   if (!signal) return browser;
   const close = () => {
     void closeBrowserSession(binding, browser);
@@ -42,7 +41,7 @@ export async function connectBrowserWithCancellation(
   binding: SyncBrowserBinding,
   sessionId: string,
 ) {
-  bindingSyncSignal(binding)?.throwIfAborted();
+  getBrowserSyncSignal(binding)?.throwIfAborted();
   return watchBrowserCancellation(
     await puppeteer.connect(binding, sessionId),
     binding,
@@ -55,7 +54,10 @@ const DAY_MS = 86_400_000;
 export type BrowserRunCapacityKind =
   "daily_quota" | "rate_limit" | "acquisition_rate_limit";
 
-export class BrowserRunCapacityError extends Error {
+export class BrowserRunCapacityError
+  extends Error
+  implements SourceSyncErrorSource
+{
   constructor(
     readonly kind: BrowserRunCapacityKind,
     readonly retryAfterSeconds: number,
@@ -68,6 +70,15 @@ export class BrowserRunCapacityError extends Error {
           : "Cloudflare 瀏覽器暫時達到使用上限，請稍後再試。",
     );
     this.name = "BrowserRunCapacityError";
+  }
+
+  toSyncError(): SourceSyncError {
+    return {
+      status: 429,
+      code: "BROWSER_BUSY",
+      retryAfterSeconds: this.retryAfterSeconds,
+      needsUserAction: false,
+    };
   }
 }
 
@@ -105,7 +116,7 @@ export async function launchBrowserWithRetry(
   binding: SyncBrowserBinding,
   options?: Parameters<typeof puppeteer.launch>[1],
 ) {
-  const syncSignal = bindingSyncSignal(binding);
+  const syncSignal = getBrowserSyncSignal(binding);
   try {
     syncSignal?.throwIfAborted();
     const browser = await puppeteer.launch(
@@ -321,8 +332,8 @@ export async function prepareBrowserLoginWithRetry<T>(
   options: LoginPreparationOptions<T>,
 ): Promise<{ browser: Browser; value: T }> {
   const { binding, connectorId } = options;
-  const signals = [bindingSyncSignal(binding), options.signal].filter(
-    (signal): signal is AbortSignal => Boolean(signal),
+  const signals = [getBrowserSyncSignal(binding), options.signal].filter(
+    (signal): signal is AbortSignal => signal instanceof AbortSignal,
   );
   const signal = AbortSignal.any(signals);
   const scopedBinding: SyncBrowserBinding = {

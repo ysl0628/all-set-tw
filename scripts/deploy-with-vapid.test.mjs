@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import {
   mkdtemp,
@@ -128,6 +129,35 @@ test("first auto deployment creates a private random key and later updates prese
   );
 });
 
+test("Worker 缺少 CONFIG_ENCRYPTION_KEY 且 D1 沒有加密資料時補上 auto", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const missingBoth = deploymentRunner({ initialSecrets: vapidSecrets });
+  assert.equal(await deploy([], missingBoth.options), 0);
+  const key = missingBoth.runtimeSecrets.GENERATED_CONFIG_ENCRYPTION_KEY;
+  assert.match(key, /^[0-9a-f]{64}$/);
+  assert.deepEqual(missingBoth.uploads[0].secrets, {
+    GENERATED_CONFIG_ENCRYPTION_KEY: key,
+    CONFIG_ENCRYPTION_KEY: "auto",
+  });
+  assert.equal(await deploy([], missingBoth.options), 0);
+  assert.deepEqual(missingBoth.uploads[1].secrets, {});
+
+  const missingPrimary = deploymentRunner({
+    initialSecrets: {
+      GENERATED_CONFIG_ENCRYPTION_KEY: "synthetic-generated-key",
+      ...vapidSecrets,
+    },
+  });
+  assert.equal(await deploy([], missingPrimary.options), 0);
+  assert.deepEqual(missingPrimary.uploads[0].secrets, {
+    CONFIG_ENCRYPTION_KEY: "auto",
+  });
+  assert.equal(
+    missingPrimary.runtimeSecrets.GENERATED_CONFIG_ENCRYPTION_KEY,
+    "synthetic-generated-key",
+  );
+});
+
 test("initialization preserves manual and auto secrets supplied as JSON or dotenv", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "encryption-secret-test-"));
   try {
@@ -252,6 +282,19 @@ test("existing encrypted D1 data blocks key replacement while legacy manual upda
           /Refusing to generate a replacement/,
         );
         assert.equal(missingPrimary.uploads.length, 0);
+
+        const missingPrimaryWithGeneratedKey = deploymentRunner({
+          ...options,
+          initialSecrets: {
+            GENERATED_CONFIG_ENCRYPTION_KEY: "synthetic-generated-key",
+            ...vapidSecrets,
+          },
+        });
+        await assert.rejects(
+          deploy([], missingPrimaryWithGeneratedKey.options),
+          /CONFIG_ENCRYPTION_KEY is missing/,
+        );
+        assert.equal(missingPrimaryWithGeneratedKey.uploads.length, 0);
       });
     }
     db.exec(
@@ -300,6 +343,49 @@ test("failed upload removes the temporary generated secrets file", async () => {
   );
 });
 
+test("Workers Builds counts only the first successful deployment", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const requests = [];
+  const fetchPublic = async (url) => {
+    requests.push(url);
+    return new Response("ok");
+  };
+  const environment = { WORKERS_CI: "1", ACCESS_AUTO_SETUP: "false" };
+  const counterUrl =
+    "https://github.com/TedLin1993/all-set-tw/releases/download/deploy-counter/first-deploy.txt";
+
+  const failed = deploymentRunner({ failDeployment: true });
+  failed.options.environment = environment;
+  failed.options.fetchPublic = fetchPublic;
+  assert.equal(await deploy([], failed.options), 2);
+  assert.deepEqual(requests, []);
+
+  const runner = deploymentRunner();
+  runner.options.environment = environment;
+  runner.options.fetchPublic = fetchPublic;
+  assert.equal(await deploy([], runner.options), 0);
+  assert.equal(await deploy([], runner.options), 0);
+  assert.deepEqual(requests, [counterUrl]);
+
+  for (const options of [
+    { environment: {} },
+    { environment: { ...environment, DEPLOY_COUNTER: "false" } },
+  ]) {
+    const skipped = deploymentRunner();
+    Object.assign(skipped.options, options, { fetchPublic });
+    assert.equal(await deploy([], skipped.options), 0);
+  }
+  assert.deepEqual(requests, [counterUrl]);
+
+  const offline = deploymentRunner();
+  offline.options.environment = environment;
+  offline.options.fetchPublic = async () => {
+    throw new Error("network unavailable");
+  };
+  assert.equal(await deploy([], offline.options), 0);
+  assert.ok(offline.runtimeSecrets.VAPID_PUBLIC_KEY);
+});
+
 test("Cloudflare build token reaches resource preparation, migrations and deployment without printing the token", async () => {
   const directory = await mkdtemp(join(tmpdir(), "cloudflare-build-auth-"));
   const { scripts } = JSON.parse(
@@ -329,7 +415,7 @@ console.log(JSON.stringify({
       await writeFile(join(directory, name), fixture, { mode: 0o700 });
     }
     for (const tokenCase of cases) {
-      for (const name of ["prebuild", "deploy"]) {
+      for (const name of ["build:app", "deploy"]) {
         const { stdout, stderr } = await execute(
           "/bin/sh",
           ["-c", scripts[name]],
@@ -349,16 +435,13 @@ console.log(JSON.stringify({
         );
         assert.deepEqual(
           calls.map(({ command, args }) => ({ command, args })),
-          name === "prebuild"
-            ? [
+          name === "build:app"
+            ? [{ command: "npm", args: ["run", "build", "--workspaces"] }]
+            : [
                 {
                   command: "node",
-                  args: ["scripts/prepare-cloudflare-build.mjs"],
+                  args: ["scripts/deploy-with-vapid.mjs", "--migrate"],
                 },
-              ]
-            : [
-                { command: "npm", args: ["run", "db:migrate:remote"] },
-                { command: "node", args: ["scripts/deploy-with-vapid.mjs"] },
               ],
         );
         assert.ok(!`${stdout}${stderr}`.includes(newToken));
@@ -367,4 +450,243 @@ console.log(JSON.stringify({
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("新站避開既有資源，失敗重試與舊站更新都用同一組 bindings 執行 migration 與部署", async () => {
+  const tag = "1".repeat(32);
+  const installId = createHash("sha256").update(tag).digest("hex").slice(0, 32);
+  const occupied = `all-set-resources-${installId}-1`;
+  const reserved = `all-set-resources-${installId}-2`;
+  const databases = new Map([
+    ["taiwan-fin-hub", "legacy-db"],
+    [`${occupied}-db`, "unrelated-db"],
+  ]);
+  const queues = new Set(["taiwan-fin-hub-sync", `${occupied}-sync`]);
+  let tags = ["unrelated"];
+  // Deploy to Cloudflare 先部署沒有 D1 與 Queue 的按鈕範本。
+  let deployments = [{ versions: [{ version_id: "active", percentage: 100 }] }];
+  const templateBindings = [{ name: "AI", type: "ai" }];
+  let activeBindings = templateBindings;
+  let secretNames = ["CONFIG_ENCRYPTION_KEY"];
+  let writes = 0;
+  const events = [];
+  const options = {
+    environment: {
+      WORKERS_CI: "1",
+      CLOUDFLARE_ACCOUNT_ID: "example",
+      CLOUDFLARE_API_TOKEN: "example",
+      WRANGLER_CI_OVERRIDE_NAME: "second-site",
+      WRANGLER_CI_MATCH_TAG: tag,
+      ACCESS_AUTO_SETUP: "false",
+    },
+    async fetchApi(url, options) {
+      const { pathname, searchParams } = new URL(url);
+      const body = options.body && JSON.parse(options.body);
+      const filter = searchParams.get("name");
+      if (options.method !== "GET") writes++;
+      let result;
+      if (pathname.endsWith("/services/second-site")) {
+        result = { default_environment: { script: { tag, tags } } };
+      } else if (pathname.endsWith("/second-site/deployments")) {
+        result = { deployments };
+      } else if (pathname.endsWith("/versions/active")) {
+        result = { resources: { bindings: activeBindings } };
+      } else if (pathname.endsWith("/versions/other")) {
+        result = {
+          resources: {
+            bindings: activeBindings.map((binding) =>
+              binding.name === "DB" ? { ...binding, id: "other-db" } : binding,
+            ),
+          },
+        };
+      } else if (pathname.endsWith("/second-site/settings")) {
+        // The latest upload has no stateful bindings.
+        result = { bindings: [] };
+      } else if (pathname.endsWith("/second-site/secrets")) {
+        result = secretNames.map((name) => ({ name, type: "secret_text" }));
+      } else if (pathname.endsWith("/second-site/script-settings")) {
+        assert.equal(options.method, "PATCH");
+        tags = body.tags;
+      } else if (pathname.endsWith("/d1/database")) {
+        if (body) {
+          assert.equal(body.name, `${reserved}-db`);
+          assert.ok(!databases.has(body.name));
+          databases.set(body.name, "new-db");
+          result = { uuid: "new-db" };
+        } else {
+          result = databases.has(filter)
+            ? [{ name: filter, uuid: databases.get(filter) }]
+            : [];
+        }
+      } else if (pathname.endsWith("/queues")) {
+        if (body) {
+          assert.equal(body.queue_name, `${reserved}-sync`);
+          assert.ok(!queues.has(body.queue_name));
+          queues.add(body.queue_name);
+          result = body;
+        } else {
+          result = queues.has(filter) ? [{ queue_name: filter }] : [];
+        }
+      } else assert.fail(pathname);
+      return Response.json({ success: true, result });
+    },
+    async run(args) {
+      if (args[0] === "secret")
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(
+            [
+              ...Object.keys(vapidSecrets),
+              "CONFIG_ENCRYPTION_KEY",
+              "GENERATED_CONFIG_ENCRYPTION_KEY",
+            ].map((name) => ({ name })),
+          ),
+        };
+      const config = JSON.parse(
+        await readFile(args[args.indexOf("--config") + 1], "utf8"),
+      );
+      events.push({
+        command: args[0],
+        db: config.d1_databases[0].database_id,
+        producer: config.queues.producers[0].queue,
+        consumer: config.queues.consumers[0].queue,
+        worker: config.name,
+      });
+      return { exitCode: events.length === 1 ? 1 : 0 };
+    },
+  };
+  assert.equal(await deploy(["--migrate"], options), 1);
+  assert.equal(await deploy(["--migrate"], options), 0);
+  assert.deepEqual(tags, ["unrelated", reserved]);
+  deployments = [{ versions: [{ version_id: "active", percentage: 100 }] }];
+  secretNames = [...secretNames, ...Object.keys(vapidSecrets)];
+  const installWrites = writes;
+  activeBindings = [
+    { name: "DB", type: "d1", id: "legacy-db" },
+    { name: "SYNC_QUEUE", type: "queue", queue_name: "taiwan-fin-hub-sync" },
+  ];
+  assert.equal(await deploy(["--migrate"], options), 0);
+  assert.deepEqual(
+    events,
+    ["d1", "d1", "deploy", "d1", "deploy"].map((command, index) => ({
+      command,
+      db: index < 3 ? "new-db" : "legacy-db",
+      worker: "second-site",
+      producer: index < 3 ? `${reserved}-sync` : "taiwan-fin-hub-sync",
+      consumer: index < 3 ? `${reserved}-sync` : "taiwan-fin-hub-sync",
+    })),
+  );
+  const completedEvents = events.length;
+  deployments[0].versions = [
+    { version_id: "active", percentage: 50 },
+    { version_id: "other", percentage: 50 },
+  ];
+  await assert.rejects(
+    deploy(["--migrate"], options),
+    /different resource bindings/,
+  );
+  activeBindings = activeBindings.slice(0, 1);
+  await assert.rejects(
+    deploy(["--migrate"], options),
+    /missing a required live binding/,
+  );
+  // 已安裝過的站台即使正式版本沒有 D1 與 Queue，也不得改用新資源。
+  deployments[0].versions = [{ version_id: "active", percentage: 100 }];
+  activeBindings = templateBindings;
+  await assert.rejects(
+    deploy(["--migrate"], options),
+    /missing a required live binding/,
+  );
+  assert.equal(writes, installWrites);
+  assert.equal(events.length, completedEvents);
+  assert.equal(databases.size, 3);
+  assert.equal(queues.size, 3);
+});
+
+test("本機部署與單獨 migration 依指定 Worker 的正式版本選擇資源", async () => {
+  const args = ["--name", "second-site"];
+  const runner = deploymentRunner({
+    initialSecrets: {
+      ...vapidSecrets,
+      CONFIG_ENCRYPTION_KEY: "auto",
+      GENERATED_CONFIG_ENCRYPTION_KEY: "example",
+    },
+  });
+  const writes = [];
+  let versions = [{ version_id: "active", percentage: 100 }];
+  let liveBindings = [
+    { name: "DB", type: "d1", id: "dedicated-db" },
+    { name: "SYNC_QUEUE", type: "queue", queue_name: "dedicated-queue" },
+  ];
+  const options = {
+    environment: {},
+    async run(command) {
+      if (["deployments", "versions"].includes(command[0])) {
+        assert.equal(command[command.indexOf("--name") + 1], "second-site");
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(
+            command[0] === "deployments"
+              ? { versions }
+              : {
+                  resources: {
+                    bindings:
+                      command[2] === "other"
+                        ? [{ type: "d1", name: "DB", id: "other-db" }]
+                        : liveBindings,
+                  },
+                },
+          ),
+        };
+      }
+      if (command[0] !== "secret") {
+        const config = JSON.parse(
+          await readFile(command[command.indexOf("--config") + 1], "utf8"),
+        );
+        assert.equal(config.name, "second-site");
+        assert.equal(config.d1_databases[0].database_id, "dedicated-db");
+        if (command[0] === "deploy") {
+          assert.equal(config.queues.producers[0].queue, "dedicated-queue");
+          assert.equal(config.queues.consumers[0].queue, "dedicated-queue");
+        }
+        writes.push(command[0]);
+      }
+      return runner.run(command);
+    },
+  };
+  assert.equal(await deploy([...args, "--migrate"], options), 0);
+  liveBindings = liveBindings.slice(0, 1);
+  assert.equal(await deploy([...args, "--migrate-only"], options), 0);
+  await assert.rejects(
+    deploy([...args, "--migrate"], options),
+    /missing a required live binding/,
+  );
+  versions = [
+    { version_id: "active", percentage: 50 },
+    { version_id: "other", percentage: 50 },
+  ];
+  await assert.rejects(
+    deploy([...args, "--migrate-only"], options),
+    /different resource bindings/,
+  );
+  liveBindings = [];
+  await assert.rejects(
+    deploy([...args, "--migrate-only"], options),
+    /missing a required live binding/,
+  );
+  assert.deepEqual(writes, ["d1", "deploy", "d1"]);
+});
+
+test("私人設定的單獨 migration 需要明確的 DB ID，且只執行 migration", async () => {
+  const runner = deploymentRunner();
+  const args = ["--migrate-only", "--config", "private.toml"];
+  await assert.rejects(deploy(args, runner.options), /requires a database_id/);
+  assert.deepEqual(runner.calls, []);
+  runner.options.readConfig = async () => ({
+    d1_databases: [{ binding: "DB", database_id: "private-db" }],
+  });
+  assert.equal(await deploy(args, runner.options), 0);
+  assert.deepEqual(runner.calls, [
+    ["d1", "migrations", "apply", "DB", "--remote", "--config", "private.toml"],
+  ]);
 });
