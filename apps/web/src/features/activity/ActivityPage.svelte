@@ -142,6 +142,7 @@
   );
   const qc = useQueryClient();
   let flow = $state<ActivityFlowFilter>("all");
+  let excludedOnly = $state(false);
   let source = $state<ActivitySourceFilter>("all");
   let search = $state("");
   let monthlySearch = $state("");
@@ -235,6 +236,7 @@
     flow: ActivityFlowFilter;
     source: ActivitySourceFilter;
     category: ActivityCategoryFilter | null;
+    excludedOnly: boolean;
     scroll: number;
     rootScroll: number;
   } | null = null;
@@ -243,12 +245,14 @@
       flow,
       source,
       category: selectedCategory,
+      excludedOnly,
       scroll: window.scrollY,
       rootScroll: document.getElementById("root")?.scrollTop ?? 0,
     };
     flow = "all";
     source = "all";
     selectedCategory = null;
+    excludedOnly = false;
     categorySheet.key = null;
     searchTime = "all";
     searchFrom = "";
@@ -265,6 +269,7 @@
       flow = saved.flow;
       source = saved.source;
       selectedCategory = saved.category;
+      excludedOnly = saved.excludedOnly;
       void tick().then(() => {
         window.scrollTo({ top: saved.scroll, behavior: "instant" });
         document
@@ -551,6 +556,10 @@
         .map((item) => item.currency),
     ),
   ]);
+  const excludedMonthlyCount = $derived(
+    monthlyCalculatedItems.filter((item) => item.excludedFromCalculation)
+      .length,
+  );
   const incomeSlices = $derived(
     buildActivityCategorySlices(monthlyCalculatedItems, "income", rateValues),
   );
@@ -594,6 +603,7 @@
       source,
       search: searching ? submittedSearch : monthlySearch,
       category: selectedCategory,
+      excludedOnly,
     }),
   );
   const fillingSearchBatch = $derived(
@@ -854,7 +864,15 @@
   }
   function chooseFlow(nextFlow: ActivityFlowFilter, clearCategory = true) {
     flow = nextFlow;
+    excludedOnly = false;
     if (clearCategory) selectedCategory = null;
+  }
+  function showExcludedActivities() {
+    chooseFlow("all");
+    excludedOnly = true;
+    void tick().then(() =>
+      activityListEl?.scrollIntoView({ behavior: "smooth", block: "start" }),
+    );
   }
   function chooseChartFlow(nextFlow: Exclude<ActivityFlowFilter, "all">) {
     chooseFlow(flow === nextFlow && !selectedCategory ? "all" : nextFlow);
@@ -862,6 +880,7 @@
   function chooseMonth(month: string) {
     selectedMonth = month;
     selectedCategory = null;
+    excludedOnly = false;
   }
   function retryActivityData() {
     if (searching && searchResults.isError) void searchResults.refetch();
@@ -1208,6 +1227,18 @@
             </p>
           </div>
         </div>
+        {#if !activitySummaryIncomplete && excludedMonthlyCount > 0}<div
+            class="mt-4 flex min-w-0 items-center justify-between gap-3 border-t border-ink/8 pt-3"
+          >
+            <p class="min-w-0 text-caption text-subtle">
+              另有 {excludedMonthlyCount} 筆不計入收支（如互轉、繳卡費、證券交割）
+            </p>
+            <button
+              class="min-h-8 shrink-0 px-2 text-caption font-semibold text-steel"
+              aria-pressed={excludedOnly}
+              onclick={showExcludedActivities}>查看</button
+            >
+          </div>{/if}
       </section>
 
       <section class="min-w-0 border-t border-ink/10 pt-5">
@@ -1322,13 +1353,15 @@
             <h2 class="truncate text-base font-semibold">
               {searching
                 ? `已載入 ${filtered.length} 筆`
-                : selectedCategory
-                  ? `${selectedMonthLabel} · ${selectedCategory.flow === "income" ? "收入" : "支出"} · ${selectedCategory.category}`
-                  : flow === "income"
-                    ? `${selectedMonthLabel} · 收入`
-                    : flow === "expense"
-                      ? `${selectedMonthLabel} · 支出`
-                      : "所有活動"}
+                : excludedOnly
+                  ? `${selectedMonthLabel} · 不計入`
+                  : selectedCategory
+                    ? `${selectedMonthLabel} · ${selectedCategory.flow === "income" ? "收入" : "支出"} · ${selectedCategory.category}`
+                    : flow === "income"
+                      ? `${selectedMonthLabel} · 收入`
+                      : flow === "expense"
+                        ? `${selectedMonthLabel} · 支出`
+                        : "所有活動"}
             </h2>
             <p class="text-caption text-subtle">
               {searching
@@ -1348,6 +1381,14 @@
             ><button
               class="min-h-8 px-2 text-caption font-semibold text-steel"
               onclick={clearCategoryFilter}>清除分類</button
+            >
+          </div>{/if}
+        {#if excludedOnly}<div
+            class="flex items-center justify-between border-y border-ink/8 py-2 text-sm"
+          >
+            <span>只顯示不計入收支的活動</span><button
+              class="min-h-8 px-2 text-caption font-semibold text-steel"
+              onclick={() => (excludedOnly = false)}>清除</button
             >
           </div>{/if}
         {#if !searching}
